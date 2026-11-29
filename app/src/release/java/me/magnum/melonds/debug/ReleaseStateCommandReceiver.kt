@@ -812,7 +812,8 @@ internal class ReleaseStateCommandReceiver : BroadcastReceiver() {
     }
 
     private fun startEmulatorActivityFromReleaseCommand(context: Context, launchIntent: Intent) {
-        val options = ActivityOptions.makeBasic()
+        val creatorOptions = ActivityOptions.makeBasic()
+        val senderOptions = ActivityOptions.makeBasic()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val mode = if (Build.VERSION.SDK_INT >= 36) {
                 ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
@@ -820,8 +821,8 @@ internal class ReleaseStateCommandReceiver : BroadcastReceiver() {
                 @Suppress("DEPRECATION")
                 ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
             }
-            options.setPendingIntentBackgroundActivityStartMode(mode)
-            options.setPendingIntentCreatorBackgroundActivityStartMode(mode)
+            senderOptions.setPendingIntentBackgroundActivityStartMode(mode)
+            creatorOptions.setPendingIntentCreatorBackgroundActivityStartMode(mode)
         }
 
         val pendingIntent = PendingIntent.getActivity(
@@ -829,6 +830,7 @@ internal class ReleaseStateCommandReceiver : BroadcastReceiver() {
             REQUEST_CODE_LAUNCH_ROM,
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            creatorOptions.toBundle(),
         )
         pendingIntent.send(
             context,
@@ -837,7 +839,7 @@ internal class ReleaseStateCommandReceiver : BroadcastReceiver() {
             null,
             null,
             null,
-            options.toBundle(),
+            senderOptions.toBundle(),
         )
     }
 

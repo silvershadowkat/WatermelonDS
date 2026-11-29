@@ -1280,6 +1280,12 @@ open class EmulatorActivity : AppCompatActivity() {
                         }
                         is EmulatorState.RunningRom,
                         is EmulatorState.RunningFirmware -> {
+                            // Native session cleanup destroys its Vulkan presenter,
+                            // while a direct ROM switch keeps the Android surfaces.
+                            // Reattach those surfaces to the new native session.
+                            if (currentPresentationBackend == PresentationBackend.VULKAN) {
+                                ensurePresentationBackend(VideoRenderer.VULKAN, forceRecreate = true)
+                            }
                             prewarmOpenGlShadersIfNeeded()
                             (it as? EmulatorState.RunningRom)?.let { running ->
                                 bootRomTitle.value = running.rom.config.customName ?: running.rom.name
@@ -2017,12 +2023,12 @@ open class EmulatorActivity : AppCompatActivity() {
         return Rect(rect.x, rect.y, rect.width, topHeight) to Rect(rect.x, rect.y + topHeight, rect.width, bottomHeight)
     }
 
-    private fun ensurePresentationBackend(renderer: VideoRenderer) {
+    private fun ensurePresentationBackend(renderer: VideoRenderer, forceRecreate: Boolean = false) {
         if (isClosingEmulator) {
             return
         }
         val targetBackend = renderer.toPresentationBackend()
-        if (targetBackend == currentPresentationBackend) {
+        if (targetBackend == currentPresentationBackend && !forceRecreate) {
             return
         }
 

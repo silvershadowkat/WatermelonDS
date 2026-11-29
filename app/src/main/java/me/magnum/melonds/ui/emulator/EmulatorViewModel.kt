@@ -444,7 +444,10 @@ class EmulatorViewModel @Inject constructor(
 
     private val foldableWindowDensity = MutableStateFlow<Float?>(null)
     private val screenGap = MutableStateFlow(settingsRepository.getScreenGap())
-    private val _currentLayout = uiLayoutProvider.currentLayout(screenGap).shareIn(viewModelScope, SharingStarted.Lazily)
+    // A new ROM session subscribes again without necessarily rotating or changing
+    // the layout. Retain the current value so presentation can restart immediately.
+    private val _currentLayout = uiLayoutProvider.currentLayout(screenGap)
+        .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
 
     private val _runtimeLayout = MutableStateFlow<RuntimeInputLayoutConfiguration?>(null)
     val runtimeLayout = _runtimeLayout.asStateFlow()

@@ -75,6 +75,15 @@ The artwork is drawn at display resolution and is independent of DS filters.
 
 ## Maintaining the fork
 
+Direct ROM switches retain the Android activity but native cleanup destroys the
+Vulkan presenter. Each new running session recreates the presentation coordinator
+to attach the existing Android surfaces to the new presenter. The shared layout
+stream replays its current value to subscribers in the next session. These changes
+do not add presentation work to individual gameplay frames.
+
+The gated release diagnostic launcher keeps PendingIntent creator and sender
+options in separate bundles; Android 16 rejects creator options at send time.
+
 The feature is contained in the Android frontend; no game-specific hooks or
 core patches are required. When merging upstream, review these seams:
 
