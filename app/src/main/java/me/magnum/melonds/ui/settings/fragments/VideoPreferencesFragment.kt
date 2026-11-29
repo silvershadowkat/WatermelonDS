@@ -14,6 +14,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.net.toUri
 import androidx.core.content.getSystemService
 import androidx.documentfile.provider.DocumentFile
+import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import me.magnum.melonds.ui.settings.viewmodel.ShaderInstallViewModel
 import androidx.lifecycle.lifecycleScope
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
@@ -42,6 +46,7 @@ import me.magnum.melonds.ui.settings.preferences.InGameLockedSwitchPreference
 import me.magnum.melonds.ui.settings.preferences.InGameLockedListPreference
 import me.magnum.melonds.ui.settings.preferences.StoragePickerPreference
 import me.magnum.melonds.extensions.addOnPreferenceChangeListener
+import me.magnum.melonds.impl.AdrenoVulkanDriverSupport
 import me.magnum.melonds.impl.AdrenoVulkanDriverManager
 import me.magnum.melonds.utils.enumValueOfIgnoreCase
 import androidx.appcompat.app.AlertDialog
@@ -56,16 +61,9 @@ import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.SimpleAdapter
 import android.widget.TextView
-import androidx.work.Constraints
-import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkInfo
-import androidx.work.WorkManager
 import java.io.File
 import java.util.Date
 import me.magnum.melonds.common.retroarch.RetroArchShaderRootResolver
-import me.magnum.melonds.common.workers.RetroArchShaderInstallWorker
 import me.magnum.melonds.domain.model.RetroArchShaderSource
 import me.magnum.melonds.impl.RetroArchShaderLibraryManager
 import me.magnum.melonds.impl.ShaderCompatibilityLog
@@ -94,6 +92,12 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
         const val FREEDRENO_SETTINGS_KEY = "video_freedreno_settings"
         const val SHADER_SETTINGS_KEY = "video_retroarch_shader_settings"
         const val HEAVY_PRESET_BADGE_THRESHOLD_MS = 60_000L
+        const val PENDING_DSLITE_PRESET = "pending_dslite_preset"
+        val DSLITE_PRESETS = listOf(
+            R.string.video_dslite_color to "handheld/color-mod/dslite-color.slangp",
+            R.string.video_dslite_lcd to "presets/handheld-plus-color-mod/lcd-grid-v2-dslite-color.slangp",
+            R.string.video_dslite_motionblur to "presets/handheld-plus-color-mod/lcd-grid-v2-dslite-color-motionblur.slangp",
+        )
     }
 
     private val helper by lazy { PreferenceFragmentHelper(this, uriPermissionManager, directoryAccessValidator) }
@@ -118,11 +122,13 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
     private val shaderWeightCache = mutableMapOf<String, RetroArchShaderPreset.Weight>()
     private lateinit var adrenoVulkanDriverManager: AdrenoVulkanDriverManager
     private var retroArchPresetScanJob: Job? = null
+    private val shaderInstall by viewModels<ShaderInstallViewModel>()
     private var shaderInstallObserverJob: Job? = null
     private var shaderInstallProgressDialog: AlertDialog? = null
     private var shaderInstallProgressBar: ProgressBar? = null
     private var shaderInstallPhaseText: TextView? = null
     private var shaderInstallDetailText: TextView? = null
+    private var pendingDsLitePreset: String? = null
     private val vulkanDriverImportLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@registerForActivityResult
         handleVulkanDriverImport(uri)
@@ -130,6 +136,8 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         setPreferencesFromResource(R.xml.pref_video, rootKey)
+        pendingDsLitePreset = savedInstanceState?.getString(PENDING_DSLITE_PRESET)
+            ?.takeIf { path -> DSLITE_PRESETS.any { it.second == path } }
 
         if (rootKey == FREEDRENO_SETTINGS_KEY) {
             setupFreedrenoSettingsSubScreen()
@@ -202,6 +210,13 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
         videoFilteringPreference.isInGameLocked = launchedInGame &&
             requireActivity().intent.getBooleanExtra(SettingsActivity.KEY_LOCK_VIDEO_FILTERING, false)
         videoFilteringPreference.inGameLockedMessageRes = R.string.cannot_change_use_rom_settings
+        findPreference<Preference>("video_dslite_preset")!!.apply {
+            isEnabled = !videoFilteringPreference.isInGameLocked
+            setOnPreferenceClickListener {
+                showDsLitePresetDialog()
+                true
+            }
+        }
         val dsiCameraSourcePreference = findPreference<ListPreference>("dsi_camera_source")!!
         val dsiCameraImagePreference = findPreference<StoragePickerPreference>("dsi_camera_static_image")!!
         val retroArchShaderRootPreference = findPreference<StoragePickerPreference>("video_retroarch_shader_root")!!
@@ -332,6 +347,7 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
             allFilteringEntries = allFilteringEntries,
         )
         videoFilteringPreference.setOnPreferenceChangeListener { _, newValue ->
+            pendingDsLitePreset = null
             updateShaderPickerPreferences(
                 renderer = enumValueOfIgnoreCase(rendererPreference.value),
                 filteringValue = newValue as String,
@@ -362,7 +378,7 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
 
     private fun setupFreedrenoSettingsSubScreen() {
         preferenceScreen.isEnabled =
-            me.magnum.melonds.impl.AdrenoVulkanDriverSupport.isSupported(requireContext()) &&
+            AdrenoVulkanDriverSupport.supportsFreedreno(requireContext()) &&
             !requireActivity().intent.getBooleanExtra(SettingsActivity.KEY_IN_GAME, false)
         for (variable in me.magnum.melonds.impl.FreedrenoSettings.variables) {
             findPreference<EditTextPreference>(
@@ -395,6 +411,16 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
         launchedInGame: Boolean,
     ) {
         modePreference.isPersistent = false
+        modePreference.setOnPreferenceChangeListener { _, value ->
+            val driverId = value as String
+            if (driverId == VULKAN_SYSTEM_DRIVER_VALUE) {
+                settingsRepository.setVulkanDriverMode(VulkanDriverMode.SYSTEM)
+            } else {
+                settingsRepository.setSelectedVulkanDriver(driverId)
+            }
+            updateVulkanDriverPreferenceSummaries(modePreference, removePreference)
+            true
+        }
 
         importPreference.setOnPreferenceClickListener {
             vulkanDriverImportLauncher.launch(
@@ -442,35 +468,13 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
             return
         }
 
+        val supportsFreedreno = AdrenoVulkanDriverSupport.supportsFreedreno(requireContext())
+        findPreference<Preference>(FREEDRENO_SETTINGS_KEY)?.isVisible = supportsFreedreno
+        importPreference.setSummary(
+            if (supportsFreedreno) R.string.video_vulkan_driver_import_summary else R.string.video_vulkan_driver_import_other_gpu
+        )
         category.summary = null
         updateVulkanDriverPreferenceSummaries(modePreference, removePreference)
-    }
-
-    private fun showVulkanDriverSelectionDialog(
-        modePreference: ListPreference,
-        removePreference: Preference,
-    ) {
-        val installedDrivers = settingsRepository.getInstalledVulkanDrivers()
-        val values = listOf(VULKAN_SYSTEM_DRIVER_VALUE) + installedDrivers.map { it.id }
-        val entries = listOf(getString(R.string.video_vulkan_driver_mode_system)) +
-            installedDrivers.map { it.displayName }
-        val selectedValue = modePreference.value ?: VULKAN_SYSTEM_DRIVER_VALUE
-        val checkedIndex = values.indexOf(selectedValue).takeIf { it >= 0 } ?: 0
-
-        AlertDialog.Builder(requireContext())
-            .setTitle(R.string.video_vulkan_driver_mode)
-            .setSingleChoiceItems(entries.toTypedArray(), checkedIndex) { dialog, which ->
-                val value = values[which]
-                if (value == VULKAN_SYSTEM_DRIVER_VALUE) {
-                    settingsRepository.setVulkanDriverMode(VulkanDriverMode.SYSTEM)
-                } else {
-                    settingsRepository.setSelectedVulkanDriver(value)
-                }
-                updateVulkanDriverPreferenceSummaries(modePreference, removePreference)
-                dialog.dismiss()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
     }
 
     private fun handleVulkanDriverImport(uri: Uri) {
@@ -559,16 +563,6 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
     }
 
     override fun onDisplayPreferenceDialog(preference: Preference) {
-        if (preference.key == "video_vulkan_driver_mode") {
-            // ListPreference already dispatches here from onClick. Opening
-            // another dialog in OnPreferenceClickListener stacks two dialogs
-            // and lets a selection change only the nonpersistent UI value.
-            showVulkanDriverSelectionDialog(
-                preference as ListPreference,
-                findPreference<Preference>("video_vulkan_driver_remove")!!,
-            )
-            return
-        }
         if (preference.key == "video_retroarch_shader_preset") {
             showRetroArchPresetBrowserDialog(preference as ListPreference)
             return
@@ -1086,6 +1080,13 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
         val isInternalSource = source == RetroArchShaderSource.INTERNAL
         val hasLibrary = isFolderSource || (isInternalSource && shaderLibraryManager.isInstalled())
 
+        val dsLitePreset = DSLITE_PRESETS.firstOrNull {
+            retroArchEnabled && isInternalSource && it.second == retroArchShaderPresetPreference.value
+        }
+        findPreference<Preference>("video_dslite_preset")?.setSummary(
+            dsLitePreset?.first ?: R.string.video_dslite_preset_summary,
+        )
+
         if (::shaderSourcePreference.isInitialized) {
             shaderSourcePreference.isVisible = retroArchEnabled
             shaderSourcePreference.summary = when (source) {
@@ -1226,6 +1227,7 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
     }
 
     private fun showShaderSourceDialog() {
+        pendingDsLitePreset = null
         val context = requireContext()
         val options = listOf(
             mapOf(
@@ -1340,74 +1342,61 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
     }
 
     private fun startShaderInstall() {
-        val request = OneTimeWorkRequestBuilder<RetroArchShaderInstallWorker>()
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build(),
-            )
-            .build()
-
-        WorkManager.getInstance(requireContext()).enqueueUniqueWork(
-            RetroArchShaderInstallWorker.WORK_NAME,
-            ExistingWorkPolicy.KEEP,
-            request,
-        )
-        showShaderInstallProgressDialog()
+        shaderInstall.start()
     }
 
     private fun observeShaderInstallWork() {
         shaderInstallObserverJob?.cancel()
         shaderInstallObserverJob = lifecycleScope.launch {
-            WorkManager.getInstance(requireContext())
-                .getWorkInfosForUniqueWorkFlow(RetroArchShaderInstallWorker.WORK_NAME)
-                .collect { workInfos ->
-                    val info = workInfos.lastOrNull() ?: return@collect
-                    when (info.state) {
-                        WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                shaderInstall.state.collect { state ->
+                    when (state) {
+                        ShaderInstallViewModel.State.Idle -> Unit
+                        is ShaderInstallViewModel.State.Running -> {
                             showShaderInstallProgressDialog()
-                            shaderInstallPhaseText?.setText(R.string.video_retroarch_shader_waiting_network)
-                            shaderInstallProgressBar?.isIndeterminate = true
-                            shaderInstallDetailText?.text = ""
+                            applyShaderInstallProgress(state.progress)
                         }
-                        WorkInfo.State.RUNNING -> {
-                            showShaderInstallProgressDialog()
-                            applyShaderInstallProgress(info)
-                        }
-                        WorkInfo.State.SUCCEEDED -> {
+                        ShaderInstallViewModel.State.Installed -> {
+                            shaderInstall.acknowledge()
                             dismissShaderInstallProgressDialog()
                             if (::shaderPresetPreference.isInitialized) {
                                 updateRetroArchPresetEntries(shaderPresetPreference, resetSelection = false)
                             }
                             refreshShaderPreferenceVisibility()
+                            pendingDsLitePreset?.let { preset ->
+                                pendingDsLitePreset = null
+                                selectDsLitePreset(preset, allowDownload = false)
+                            }
                         }
-                        WorkInfo.State.FAILED -> {
+                        is ShaderInstallViewModel.State.Failed -> {
+                            shaderInstall.acknowledge()
+                            pendingDsLitePreset = null
                             dismissShaderInstallProgressDialog()
-                            val reasonName = info.outputData.getString(RetroArchShaderInstallWorker.KEY_FAILURE_REASON)
-                            val reason = runCatching {
-                                RetroArchShaderLibraryManager.ShaderInstallException.Reason.valueOf(reasonName.orEmpty())
-                            }.getOrDefault(RetroArchShaderLibraryManager.ShaderInstallException.Reason.HttpError)
-                            showShaderInstallError(
-                                reason,
-                                info.outputData.getLong(RetroArchShaderInstallWorker.KEY_REQUIRED_BYTES, 0),
-                            )
+                            showShaderInstallError(state.error.reason, state.error.requiredBytes)
                             refreshShaderPreferenceVisibility()
                         }
-                        WorkInfo.State.CANCELLED -> {
+                        ShaderInstallViewModel.State.Cancelled -> {
+                            shaderInstall.acknowledge()
+                            pendingDsLitePreset = null
                             dismissShaderInstallProgressDialog()
                             refreshShaderPreferenceVisibility()
                         }
                     }
                 }
+            }
         }
     }
 
-    private fun applyShaderInstallProgress(info: WorkInfo) {
+    private fun applyShaderInstallProgress(progress: RetroArchShaderLibraryManager.InstallProgress?) {
         val progressBar = shaderInstallProgressBar ?: return
-        when (info.progress.getString(RetroArchShaderInstallWorker.KEY_PHASE)) {
-            RetroArchShaderInstallWorker.PHASE_DOWNLOADING -> {
-                val total = info.progress.getLong(RetroArchShaderInstallWorker.KEY_TOTAL_BYTES, 0)
-                val downloaded = info.progress.getLong(RetroArchShaderInstallWorker.KEY_DOWNLOADED_BYTES, 0)
+        when (progress) {
+            null -> {
+                progressBar.isIndeterminate = true
+                shaderInstallPhaseText?.setText(R.string.starting)
+            }
+            is RetroArchShaderLibraryManager.InstallProgress.Downloading -> {
+                val total = progress.update.totalSize
+                val downloaded = progress.update.downloadedBytes
                 shaderInstallPhaseText?.setText(R.string.video_retroarch_shader_downloading)
                 if (total > 0) {
                     progressBar.isIndeterminate = false
@@ -1421,9 +1410,9 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
                     progressBar.isIndeterminate = true
                 }
             }
-            RetroArchShaderInstallWorker.PHASE_EXTRACTING -> {
-                val total = info.progress.getInt(RetroArchShaderInstallWorker.KEY_ENTRIES_TOTAL, 0)
-                val done = info.progress.getInt(RetroArchShaderInstallWorker.KEY_ENTRIES_DONE, 0)
+            is RetroArchShaderLibraryManager.InstallProgress.Extracting -> {
+                val total = progress.entriesTotal
+                val done = progress.entriesDone
                 shaderInstallPhaseText?.setText(R.string.video_retroarch_shader_extracting)
                 if (total > 0) {
                     progressBar.isIndeterminate = false
@@ -1433,7 +1422,7 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
                     progressBar.isIndeterminate = true
                 }
             }
-            RetroArchShaderInstallWorker.PHASE_FINALIZING -> {
+            RetroArchShaderLibraryManager.InstallProgress.Finalizing -> {
                 shaderInstallPhaseText?.setText(R.string.video_retroarch_shader_finalizing)
                 progressBar.isIndeterminate = true
                 shaderInstallDetailText?.text = ""
@@ -1469,9 +1458,8 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
             .setTitle(R.string.video_retroarch_shader_install_notification_title)
             .setView(container)
             .setCancelable(false)
-            .setPositiveButton(R.string.move_to_background) { dialog, _ -> dialog.dismiss() }
             .setNegativeButton(android.R.string.cancel) { dialog, _ ->
-                WorkManager.getInstance(context).cancelUniqueWork(RetroArchShaderInstallWorker.WORK_NAME)
+                shaderInstall.cancel()
                 dialog.dismiss()
             }
             .create()
@@ -1514,10 +1502,69 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
     }
 
     private fun applyRetroArchPresetSelection(preference: ListPreference, selectedPreset: String) {
+        pendingDsLitePreset = null
         preference.value = selectedPreset
         preference.entries = arrayOf(selectedPreset)
         preference.entryValues = arrayOf(selectedPreset)
         preference.summary = selectedPreset
+        refreshShaderPreferenceVisibility()
+    }
+
+    private fun showDsLitePresetDialog() {
+        val preferences = preferenceManager.sharedPreferences
+        val currentPreset = preferences?.getString("video_retroarch_shader_preset", null)
+        val enabled = preferences?.getString("video_filtering", "none") == "retroarch" &&
+            resolveShaderSource() == RetroArchShaderSource.INTERNAL
+        val selectedIndex = DSLITE_PRESETS.indexOfFirst { enabled && it.second == currentPreset }
+        AlertDialog.Builder(requireContext())
+            .setTitle(R.string.video_dslite_preset_title)
+            .setSingleChoiceItems(DSLITE_PRESETS.map { getString(it.first) }.toTypedArray(), selectedIndex) { dialog, which ->
+                dialog.dismiss()
+                pendingDsLitePreset = null
+                selectDsLitePreset(DSLITE_PRESETS[which].second)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun selectDsLitePreset(preset: String, allowDownload: Boolean = true) {
+        if (DSLITE_PRESETS.none { it.second == preset }) {
+            return
+        }
+        lifecycleScope.launch {
+            val available = withContext(Dispatchers.IO) {
+                shaderLibraryManager.libraryRoot?.let { File(it, preset).isFile } == true
+            }
+            if (available) {
+                preferenceManager.sharedPreferences?.edit()
+                    ?.putString("video_retroarch_shader_source", RetroArchShaderSource.INTERNAL.preferenceValue)
+                    ?.putString("video_retroarch_shader_preset", preset)
+                    ?.putString("video_filtering", "retroarch")
+                    ?.remove("video_retroarch_shader_parameters")
+                    ?.putBoolean("video_retroarch_shader_clear_history", false)
+                    ?.apply()
+                findPreference<ListPreference>("video_filtering")?.value = "retroarch"
+                findPreference<EditTextPreference>("video_retroarch_shader_parameters")?.text = null
+                findPreference<SwitchPreference>("video_retroarch_shader_clear_history")?.isChecked = false
+                applyRetroArchPresetSelection(shaderPresetPreference, preset)
+            } else if (allowDownload) {
+                AlertDialog.Builder(requireContext())
+                    .setMessage(R.string.video_dslite_download)
+                    .setPositiveButton(R.string.video_retroarch_shader_install_title) { _, _ ->
+                        pendingDsLitePreset = preset
+                        startShaderInstall()
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            } else {
+                Toast.makeText(requireContext(), R.string.video_dslite_unavailable, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(PENDING_DSLITE_PRESET, pendingDsLitePreset)
     }
 
     private fun showVulkanUnavailableDialog() {
@@ -1531,6 +1578,12 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
     private fun updateDsiCameraImagePreference(preference: StoragePickerPreference, dsiCameraSourceValue: String) {
         val newSource = enumValueOfIgnoreCase<DSiCameraSourceType>(dsiCameraSourceValue)
         preference.isVisible = newSource == DSiCameraSourceType.STATIC_IMAGE
+    }
+
+    override fun onStop() {
+        if (activity?.isChangingConfigurations != true) shaderInstall.cancel()
+        dismissShaderInstallProgressDialog()
+        super.onStop()
     }
 
     override fun onResume() {
@@ -1587,6 +1640,8 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
         val dialogView = LayoutInflater.from(requireContext()).inflate(R.layout.dialog_dual_screen_presets, null)
         val radioGroup = dialogView.findViewById<RadioGroup>(R.id.radioGroupPresets)
         val keepAspectSwitch = dialogView.findViewById<SwitchCompat>(R.id.switchKeepAspectRatio)
+        val sameScreenSizeSwitch = dialogView.findViewById<SwitchCompat>(R.id.switchSameScreenSize)
+        sameScreenSizeSwitch.isChecked = settingsRepository.isSameScreenSizeEnabled()
         val integerScaleSwitch = dialogView.findViewById<SwitchCompat>(R.id.switchIntegerScale)
         val fillAreaButton = dialogView.findViewById<Button>(R.id.buttonFillAreaOptions)
         val verticalAlignmentButton = dialogView.findViewById<Button>(R.id.buttonVerticalAlignmentOptions)
@@ -1681,6 +1736,7 @@ class VideoPreferencesFragment : BasePreferenceFragment(), PreferenceFragmentTit
             .setTitle(R.string.dual_screen_presets_settings_title)
             .setView(dialogView)
             .setPositiveButton(R.string.ok) { _, _ ->
+                settingsRepository.setSameScreenSizeEnabled(sameScreenSizeSwitch.isChecked)
                 settingsRepository.setDualScreenPreset(selectedPreset)
                 settingsRepository.setExternalDisplayKeepAspectRatioEnabled(keepAspectRatio)
                 settingsRepository.setDualScreenIntegerScaleEnabled(integerScale && selectedPreset != DualScreenPreset.OFF)

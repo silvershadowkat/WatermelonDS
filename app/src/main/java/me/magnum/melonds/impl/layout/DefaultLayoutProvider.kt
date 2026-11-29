@@ -13,6 +13,7 @@ import me.magnum.melonds.domain.model.layout.Insets
 import me.magnum.melonds.domain.model.layout.LayoutComponent
 import me.magnum.melonds.domain.model.layout.LayoutDisplay
 import me.magnum.melonds.domain.model.layout.PositionedLayoutComponent
+import me.magnum.melonds.domain.model.layout.ScreenGap
 import me.magnum.melonds.domain.model.layout.ScreenFold
 import me.magnum.melonds.domain.model.layout.ScreenLayout
 import me.magnum.melonds.domain.model.layout.UILayout
@@ -27,11 +28,10 @@ class DefaultLayoutProvider(
     private val screenUnitsConverter: ScreenUnitsConverter,
 ) {
 
-    fun buildDefaultLayout(variant: UILayoutVariant): UILayout {
+    fun buildDefaultLayout(variant: UILayoutVariant, gap: ScreenGap = ScreenGap.OFF): UILayout {
         val width = variant.uiSize.x
         val height = variant.uiSize.y
         val orientation = variant.orientation
-        val folds = variant.folds
         val mainDisplay = variant.displays.mainScreenDisplay
         val secondaryDisplay = variant.displays.secondaryScreenDisplay
         val mainDisplayInsets = variant.uiInsets
@@ -68,27 +68,15 @@ class DefaultLayoutProvider(
                 mainLayout to buildSingleScreenLayout(secondaryDisplay.width, secondaryDisplay.height, LayoutComponent.TOP_SCREEN)
             }
         } else {
-            val mainScreenLayout = when (orientation) {
-                Orientation.PORTRAIT -> {
-                    if (folds.any { it.orientation == Orientation.LANDSCAPE }) {
-                        // Flip-phone layout
-                        buildDefaultFoldingPortraitLayout(width, height, folds, mainDisplayInsets)
-                    } else {
-                        // Simple portrait layout. Ignore vertical fold since there's no good way to support it
-                        buildDefaultPortraitLayout(width, height, mainDisplayInsets)
-                    }
-                }
-                Orientation.LANDSCAPE -> {
-                    if (folds.any { it.orientation == Orientation.PORTRAIT }) {
-                        // Book layout
-                        buildDefaultFoldingLandscapeLayout(width, height, folds, mainDisplayInsets)
-                    } else if (folds.any { it.orientation == Orientation.LANDSCAPE }) {
-                        // Flip-phone layout
-                        buildDefaultFoldingPortraitLayout(width, height, folds, mainDisplayInsets)
-                    } else {
-                        // No fold
-                        buildDefaultLandscapeLayout(width, height, mainDisplayInsets)
-                    }
+            val gapPx = screenUnitsConverter.dpToPixels(gap.dp.toFloat()).roundToInt()
+            val fold = variant.folds.firstOrNull()
+            val mainScreenLayout = when (fold?.orientation) {
+                Orientation.LANDSCAPE -> buildDefaultFoldingPortraitLayout(width, height, fold, mainDisplayInsets)
+                Orientation.PORTRAIT -> buildDefaultFoldingLandscapeLayout(width, height, fold, mainDisplayInsets)
+                null -> if (width > height || width == height && orientation == Orientation.LANDSCAPE) {
+                    buildDefaultLandscapeLayout(width, height, mainDisplayInsets, gapPx = gapPx)
+                } else {
+                    buildDefaultPortraitLayout(width, height, mainDisplayInsets, gapPx = gapPx)
                 }
             }
             mainScreenLayout to ScreenLayout()
@@ -97,7 +85,7 @@ class DefaultLayoutProvider(
         return UILayout(mainScreenLayout, secondaryScreenLayout)
     }
 
-    private fun buildDefaultPortraitLayout(width: Int, height: Int, insets: Insets, singleScreenComponent: LayoutComponent? = null): ScreenLayout {
+    private fun buildDefaultPortraitLayout(width: Int, height: Int, insets: Insets, singleScreenComponent: LayoutComponent? = null, gapPx: Int = 0): ScreenLayout {
         require(singleScreenComponent?.isScreen() != false) { "When specifying a single screen component, it must be a screen component" }
 
         val safeLeft = insets.left
@@ -120,37 +108,33 @@ class DefaultLayoutProvider(
         val screenCount = if (singleScreenComponent == null) 2 else 1
         val thumbInset = screenUnitsConverter.dpToPixels(24f).toInt()
         val controlHeight = largeButtonsSize + lrButtonsSize + thumbInset
-        val availableScreenHeight = ((safeHeight - controlHeight).coerceAtLeast(screenCount) / screenCount)
+        val screenGap = if (screenCount == 2) gapPx.coerceAtLeast(0) else 0
+        val availableScreenHeight = ((safeHeight - controlHeight - screenGap).coerceAtLeast(screenCount) / screenCount)
         if (screenHeight > availableScreenHeight) {
             screenHeight = availableScreenHeight
             screenWidth = (screenHeight * consoleAspectRatio).roundToInt()
         }
 
-        val screenComponents = if (singleScreenComponent == null) {
-            var screenMargin = (safeWidth - screenWidth) / 2
-            if (screenHeight * 2 > safeHeight) {
-                screenWidth = (safeHeight / 2 * consoleAspectRatio).toInt()
-                screenHeight = safeHeight / 2
-                screenMargin = (safeWidth - screenWidth) / 2
-            }
-
+        val screens = if (singleScreenComponent == null) {
+            val screenMargin = (safeWidth - screenWidth) / 2
             val topScreenView = Rect(safeLeft + screenMargin, safeTop, screenWidth, screenHeight)
-            val bottomScreenView = Rect(safeLeft + screenMargin, safeTop + screenHeight, screenWidth, screenHeight)
+            val bottomScreenView = Rect(safeLeft + screenMargin, safeTop + screenHeight + screenGap, screenWidth, screenHeight)
 
-            arrayOf(
+            listOf(
                 PositionedLayoutComponent(topScreenView, LayoutComponent.TOP_SCREEN),
                 PositionedLayoutComponent(bottomScreenView, LayoutComponent.BOTTOM_SCREEN),
             )
         } else {
             // Align screen to the top of the safe area
             val screenArea = Rect(safeLeft + (safeWidth - screenWidth) / 2, safeTop, screenWidth, screenHeight)
-            arrayOf(PositionedLayoutComponent(screenArea, singleScreenComponent))
+            listOf(PositionedLayoutComponent(screenArea, singleScreenComponent))
         }
 
-        val screensBottom = if (singleScreenComponent == null) safeTop + screenHeight * 2 else safeTop + screenHeight
+        val bottomScreen = screens.last().rect
+        val screensBottom = bottomScreen.bottom
         // Check if there's space to put all the buttons below the screens. If not, place L, R, and utility buttons aligned with the top of the bottom screen
-        val utilityButtonsTop = if (screensBottom + lrButtonsSize + largeButtonsSize > height) {
-            safeTop + screenHeight
+        val utilityButtonsTop = if (singleScreenComponent == null && screensBottom + lrButtonsSize + largeButtonsSize > height) {
+            bottomScreen.y
         } else {
             screensBottom
         }
@@ -159,8 +143,7 @@ class DefaultLayoutProvider(
         val buttonsView = Rect(width - safeRight - thumbInset - largeButtonsSize, height - safeBottom - thumbInset - largeButtonsSize, largeButtonsSize, largeButtonsSize)
 
         return ScreenLayout(
-            listOf(
-                *screenComponents,
+            screens + listOf(
                 PositionedLayoutComponent(dpadView, LayoutComponent.DPAD),
                 PositionedLayoutComponent(buttonsView, LayoutComponent.BUTTONS),
                 PositionedLayoutComponent(Rect(safeLeft, utilityButtonsTop, lrButtonsSize, lrButtonsSize), LayoutComponent.BUTTON_L),
@@ -175,7 +158,7 @@ class DefaultLayoutProvider(
         )
     }
 
-    private fun buildDefaultLandscapeLayout(width: Int, height: Int, insets: Insets, singleScreenComponent: LayoutComponent? = null): ScreenLayout {
+    private fun buildDefaultLandscapeLayout(width: Int, height: Int, insets: Insets, singleScreenComponent: LayoutComponent? = null, gapPx: Int = 0): ScreenLayout {
         require(singleScreenComponent?.isScreen() != false) { "When specifying a single screen component, it must be a screen component" }
 
         val safeLeft = insets.left
@@ -190,35 +173,19 @@ class DefaultLayoutProvider(
         val smallButtonsSize = screenUnitsConverter.dpToPixels(40f).toInt()
         val spacing4dp = screenUnitsConverter.dpToPixels(4f).toInt()
 
-        val screenComponents = if (singleScreenComponent == null) {
-            var topScreenWidth = (safeWidth * 0.66f).roundToInt()
-            var topScreenHeight = (topScreenWidth / consoleAspectRatio).toInt()
-            if (topScreenHeight > safeHeight) {
-                topScreenWidth = (safeHeight * consoleAspectRatio).toInt()
-                topScreenHeight = safeHeight
-            }
-
-            val topScreenView = Rect(safeLeft, safeTop, topScreenWidth, topScreenHeight)
-            val bottomScreenWidth = safeWidth - topScreenWidth
-            val bottomScreenHeight = (bottomScreenWidth / consoleAspectRatio).toInt()
-            val bottomScreenView = Rect(safeLeft + topScreenWidth, safeTop, bottomScreenWidth, bottomScreenHeight)
-
-            arrayOf(
-                PositionedLayoutComponent(topScreenView, LayoutComponent.TOP_SCREEN),
-                PositionedLayoutComponent(bottomScreenView, LayoutComponent.BOTTOM_SCREEN),
-            )
+        val screens = if (singleScreenComponent == null) {
+            defaultScreenPair(Rect(safeLeft, safeTop, safeWidth, safeHeight), Orientation.LANDSCAPE, gapPx)
         } else {
             val screenArea = centerScreenIn(safeWidth, safeHeight)
             val offsetScreen = Rect(screenArea.x + safeLeft, screenArea.y + safeTop, screenArea.width, screenArea.height)
-            arrayOf(PositionedLayoutComponent(offsetScreen, singleScreenComponent))
+            listOf(PositionedLayoutComponent(offsetScreen, singleScreenComponent))
         }
 
         val dpadView = Rect(safeLeft, height - safeBottom - largeButtonsSize, largeButtonsSize, largeButtonsSize)
         val buttonsView = Rect(width - safeRight - largeButtonsSize, height - safeBottom - largeButtonsSize, largeButtonsSize, largeButtonsSize)
 
         return ScreenLayout(
-            listOf(
-                *screenComponents,
+            screens + listOf(
                 PositionedLayoutComponent(dpadView, LayoutComponent.DPAD),
                 PositionedLayoutComponent(buttonsView, LayoutComponent.BUTTONS),
                 PositionedLayoutComponent(Rect(safeLeft, safeTop, lrButtonsSize, lrButtonsSize), LayoutComponent.BUTTON_L),
@@ -236,25 +203,23 @@ class DefaultLayoutProvider(
     /**
      * Creates a portrait layout that supports a horizontal fold. Screens are attached to either sides of the fold and as large as they can be to fit the screen.
      */
-    private fun buildDefaultFoldingPortraitLayout(width: Int, height: Int, folds: List<ScreenFold>, insets: Insets): ScreenLayout {
-        // Only one fold is supported for now
-        val mainFold = folds.first()
-
+    private fun buildDefaultFoldingPortraitLayout(width: Int, height: Int, mainFold: ScreenFold, insets: Insets): ScreenLayout {
         val safeLeft = insets.left
         val safeTop = insets.top
         val safeRight = insets.right
         val safeBottom = insets.bottom
         val safeWidth = width - safeLeft - safeRight
 
-        val largeButtonsSize = screenUnitsConverter.dpToPixels(140f).toInt()
-        val lrButtonsSize = screenUnitsConverter.dpToPixels(50f).toInt()
-        val smallButtonsSize = screenUnitsConverter.dpToPixels(40f).toInt()
-        val spacing4dp = screenUnitsConverter.dpToPixels(4f).toInt()
+        val topHalfHeight = mainFold.foldBounds.y - safeTop
+        val bottomHalfHeight = height - safeBottom - mainFold.foldBounds.bottom
+        val largeButtonsSize = minOf(screenUnitsConverter.dpToPixels(140f).toInt(), safeWidth / 3, bottomHalfHeight / 2)
+        val lrButtonsSize = minOf(screenUnitsConverter.dpToPixels(50f).toInt(), safeWidth / 8, bottomHalfHeight / 3)
+        val smallButtonsSize = minOf(screenUnitsConverter.dpToPixels(40f).toInt(), safeWidth / 8, bottomHalfHeight / 3)
+        val spacing4dp = minOf(screenUnitsConverter.dpToPixels(4f).toInt(), safeWidth / 64)
+        val center = safeLeft + safeWidth / 2
 
         var screenWidth = safeWidth
         var screenHeight = (safeWidth / consoleAspectRatio).toInt()
-        val topHalfHeight = mainFold.foldBounds.y - safeTop
-        val bottomHalfHeight = height - safeBottom - mainFold.foldBounds.bottom
         var screenMargin = 0
         if (screenHeight > topHalfHeight || screenHeight > bottomHalfHeight) {
             val limitingHeight = min(topHalfHeight, bottomHalfHeight)
@@ -276,12 +241,12 @@ class DefaultLayoutProvider(
                 PositionedLayoutComponent(buttonsView, LayoutComponent.BUTTONS),
                 PositionedLayoutComponent(Rect(safeLeft, mainFold.foldBounds.bottom, lrButtonsSize, lrButtonsSize), LayoutComponent.BUTTON_L),
                 PositionedLayoutComponent(Rect(width - safeRight - lrButtonsSize, mainFold.foldBounds.bottom, lrButtonsSize, lrButtonsSize), LayoutComponent.BUTTON_R),
-                PositionedLayoutComponent(Rect(width / 2 - smallButtonsSize - spacing4dp / 2, height - safeBottom - smallButtonsSize, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_SELECT),
-                PositionedLayoutComponent(Rect(width / 2 + spacing4dp / 2, height - safeBottom - smallButtonsSize, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_START),
-                PositionedLayoutComponent(Rect(width / 2 - (smallButtonsSize * 2.0 + spacing4dp * 1.5).toInt(), mainFold.foldBounds.bottom, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_HINGE),
-                PositionedLayoutComponent(Rect(width / 2 - smallButtonsSize - (spacing4dp / 2.0).toInt(), mainFold.foldBounds.bottom, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_TOGGLE_SOFT_INPUT),
-                PositionedLayoutComponent(Rect(width / 2 + spacing4dp + (spacing4dp / 2.0).toInt(), mainFold.foldBounds.bottom, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_MICROPHONE_TOGGLE),
-                PositionedLayoutComponent(Rect(width / 2 + smallButtonsSize + (spacing4dp * 1.5).toInt(), mainFold.foldBounds.bottom, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_FAST_FORWARD_TOGGLE),
+                PositionedLayoutComponent(Rect(center - smallButtonsSize - spacing4dp / 2, height - safeBottom - smallButtonsSize, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_SELECT),
+                PositionedLayoutComponent(Rect(center + spacing4dp / 2, height - safeBottom - smallButtonsSize, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_START),
+                PositionedLayoutComponent(Rect(center - (smallButtonsSize * 2.0 + spacing4dp * 1.5).toInt(), mainFold.foldBounds.bottom, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_HINGE),
+                PositionedLayoutComponent(Rect(center - smallButtonsSize - (spacing4dp / 2.0).toInt(), mainFold.foldBounds.bottom, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_TOGGLE_SOFT_INPUT),
+                PositionedLayoutComponent(Rect(center + spacing4dp / 2, mainFold.foldBounds.bottom, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_MICROPHONE_TOGGLE),
+                PositionedLayoutComponent(Rect(center + smallButtonsSize + (spacing4dp * 1.5).toInt(), mainFold.foldBounds.bottom, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_FAST_FORWARD_TOGGLE),
             )
         )
     }
@@ -289,20 +254,18 @@ class DefaultLayoutProvider(
     /**
      * Creates a landscape layout that supports a vertical fold. Screens are attached to either sides of the fold and as large as they can be to fit the screen.
      */
-    private fun buildDefaultFoldingLandscapeLayout(width: Int, height: Int, folds: List<ScreenFold>, insets: Insets): ScreenLayout {
-        // Only one fold is supported for now
-        val mainFold = folds.first()
-
+    private fun buildDefaultFoldingLandscapeLayout(width: Int, height: Int, mainFold: ScreenFold, insets: Insets): ScreenLayout {
         val safeLeft = insets.left
         val safeTop = insets.top
         val safeRight = insets.right
         val safeBottom = insets.bottom
         val safeHeight = height - safeTop - safeBottom
 
-        val largeButtonsSize = screenUnitsConverter.dpToPixels(140f).toInt()
-        val lrButtonsSize = screenUnitsConverter.dpToPixels(50f).toInt()
-        val smallButtonsSize = screenUnitsConverter.dpToPixels(40f).toInt()
-        val spacing8dp = screenUnitsConverter.dpToPixels(8f).toInt()
+        val paneWidth = minOf(mainFold.foldBounds.x - safeLeft, width - safeRight - mainFold.foldBounds.right)
+        val smallButtonsSize = minOf(screenUnitsConverter.dpToPixels(40f).toInt(), paneWidth / 5, safeHeight / 3)
+        val spacing8dp = minOf(screenUnitsConverter.dpToPixels(8f).toInt(), paneWidth / 32)
+        val largeButtonsSize = minOf(screenUnitsConverter.dpToPixels(140f).toInt(), paneWidth - smallButtonsSize - 2 * spacing8dp, safeHeight / 2)
+        val lrButtonsSize = minOf(screenUnitsConverter.dpToPixels(50f).toInt(), paneWidth - 2 * (smallButtonsSize + spacing8dp), safeHeight / 3)
 
         // Position to the left of the fold, attached to the fold. As big as the screen allows
         var topScreenWidth = mainFold.foldBounds.x - safeLeft
@@ -344,8 +307,8 @@ class DefaultLayoutProvider(
                 PositionedLayoutComponent(Rect(mainFold.foldBounds.right + spacing8dp, height - safeBottom - smallButtonsSize, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_START),
                 PositionedLayoutComponent(Rect(mainFold.foldBounds.x - smallButtonsSize * 2 - spacing8dp * 2, safeTop, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_HINGE),
                 PositionedLayoutComponent(Rect(mainFold.foldBounds.x - smallButtonsSize - spacing8dp, safeTop, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_TOGGLE_SOFT_INPUT),
-                PositionedLayoutComponent(Rect(mainFold.foldBounds.right + smallButtonsSize + spacing8dp, safeTop, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_MICROPHONE_TOGGLE),
-                PositionedLayoutComponent(Rect(mainFold.foldBounds.right + spacing8dp * 2, safeTop, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_FAST_FORWARD_TOGGLE),
+                PositionedLayoutComponent(Rect(mainFold.foldBounds.right + spacing8dp, safeTop, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_MICROPHONE_TOGGLE),
+                PositionedLayoutComponent(Rect(mainFold.foldBounds.right + smallButtonsSize + spacing8dp * 2, safeTop, smallButtonsSize, smallButtonsSize), LayoutComponent.BUTTON_FAST_FORWARD_TOGGLE),
             )
         )
     }

@@ -1,5 +1,6 @@
 package me.magnum.melonds.ui.romlist.composables
 
+import me.magnum.melonds.ui.romlist.boxart.boxArtKey
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.MutatePriority
@@ -64,6 +65,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import me.magnum.melonds.R
+import me.magnum.melonds.multiplayer.MultiplayerInvitePill
+import me.magnum.melonds.multiplayer.MultiplayerNearbyWatch
 import me.magnum.melonds.domain.model.RomFilter
 import me.magnum.melonds.domain.model.RomScanningStatus
 import me.magnum.melonds.domain.model.RomViewMode
@@ -78,7 +81,7 @@ import me.magnum.melonds.ui.theme.watermelon
 fun RomBrowserScreen(
     state: RomBrowserUiState,
     coverByUri: Map<String, String>,
-    boxArtByUri: Map<String, String>,
+    boxArtByRom: Map<String, String>,
     useCoverArt: Boolean,
     searchQuery: String,
     allowConfiguration: Boolean,
@@ -97,7 +100,9 @@ fun RomBrowserScreen(
     onBootFirmwareDs: () -> Unit,
     onBootFirmwareDsi: () -> Unit,
     onOpenDsiWareManager: () -> Unit,
+    onOpenMultiplayer: () -> Unit,
     onOpenSettings: () -> Unit,
+    onJoinNearby: (String) -> Unit = {},
     onRomVisible: (Rom) -> Unit = {},
     onFocusedRomChanged: (Rom?) -> Unit = {},
     onDpadDownGateChanged: ((() -> Boolean)?) -> Unit = {},
@@ -185,9 +190,15 @@ fun RomBrowserScreen(
                 onBootFirmwareDs = onBootFirmwareDs,
                 onBootFirmwareDsi = onBootFirmwareDsi,
                 onOpenDsiWareManager = onOpenDsiWareManager,
+                onOpenMultiplayer = onOpenMultiplayer,
                 onRefresh = onRefresh,
                 onOpenSettings = onOpenSettings,
             )
+
+            if (!state.isSearchActive) {
+                MultiplayerNearbyWatch()
+            }
+            val invite: @Composable () -> Unit = { if (!state.isSearchActive) MultiplayerInvitePill(onJoinNearby) }
 
             if (scanningStatus == RomScanningStatus.SCANNING) {
                 LinearProgressIndicator(
@@ -216,6 +227,7 @@ fun RomBrowserScreen(
                         FilterChipsRow(
                             selected = state.filter,
                             onFilterSelected = onFilterSelected,
+                            trailing = invite,
                         )
                         EmptyState(filter = state.filter)
                     }
@@ -227,7 +239,7 @@ fun RomBrowserScreen(
                                     state = state,
                                     gridState = gridState,
                                     coverByUri = coverByUri,
-                                    boxArtByUri = boxArtByUri,
+                                    boxArtByRom = boxArtByRom,
                                     useCoverArt = useCoverArt,
                                     confirmedAchievementHashes = confirmedAchievementHashes,
                                     showAlphabetBar = showAlphabetBar,
@@ -247,12 +259,13 @@ fun RomBrowserScreen(
                                     onSortSelected = onSortSelected,
                                     onNavigateUp = onNavigateUp,
                                     onRomVisible = onRomVisible,
+                                    invite = invite,
                                 )
                                 RomViewMode.LIST -> ListContent(
                                     state = state,
                                     listState = listState,
                                     coverByUri = coverByUri,
-                                    boxArtByUri = boxArtByUri,
+                                    boxArtByRom = boxArtByRom,
                                     useCoverArt = useCoverArt,
                                     allowConfiguration = allowConfiguration,
                                     confirmedAchievementHashes = confirmedAchievementHashes,
@@ -273,6 +286,7 @@ fun RomBrowserScreen(
                                     onSortSelected = onSortSelected,
                                     onNavigateUp = onNavigateUp,
                                     onRomVisible = onRomVisible,
+                                    invite = invite,
                                 )
                             }
                         }
@@ -361,7 +375,7 @@ private fun GridContent(
     state: RomBrowserUiState,
     gridState: LazyGridState,
     coverByUri: Map<String, String>,
-    boxArtByUri: Map<String, String>,
+    boxArtByRom: Map<String, String>,
     useCoverArt: Boolean,
     confirmedAchievementHashes: Set<String>,
     showAlphabetBar: Boolean,
@@ -381,6 +395,7 @@ private fun GridContent(
     onSortSelected: (SortingMode) -> Unit,
     onNavigateUp: () -> Unit,
     onRomVisible: (Rom) -> Unit,
+    invite: @Composable () -> Unit,
 ) {
     val folders = state.entries.take(folderCount).filterIsInstance<RomBrowserEntry.Folder>()
     val roms = state.entries.drop(folderCount).filterIsInstance<RomBrowserEntry.RomItem>()
@@ -408,6 +423,7 @@ private fun GridContent(
                     selected = state.filter,
                     onFilterSelected = onFilterSelected,
                     modifier = Modifier.padding(start = 0.dp),
+                    trailing = invite,
                 )
             }
             if (showContinueShelf) {
@@ -415,7 +431,7 @@ private fun GridContent(
                     ContinuePlayingShelf(
                         roms = state.continuePlaying,
                         coverByUri = coverByUri,
-                        boxArtByUri = boxArtByUri,
+                        boxArtByRom = boxArtByRom,
                         useCoverArt = useCoverArt,
                         onRomClicked = onRomClick,
                         onRomLongPressed = onRomLongPress,
@@ -468,14 +484,14 @@ private fun GridContent(
                 key = { _, entry -> "rom:${entry.rom.uri}" },
             ) { romIdx, entry ->
                 val entryIndex = folderCount + romIdx
-                LaunchedEffect(entry.rom.uri, entry.rom.config.iconSource, useCoverArt) {
+                LaunchedEffect(entry.rom.boxArtKey(), entry.rom.config.iconSource, useCoverArt) {
                     onRomVisible(entry.rom)
                 }
                 RomGridCard(
                     rom = entry.rom,
                     coverUrl = coverByUri[entry.rom.uri.toString()],
-                    boxArtUrl = boxArtByUri[entry.rom.uri.toString()]?.takeIf { it.isNotEmpty() },
-                    boxArtLoading = boxArtByUri[entry.rom.uri.toString()] == null,
+                    boxArtUrl = boxArtByRom[entry.rom.boxArtKey()]?.takeIf { it.isNotEmpty() },
+                    boxArtLoading = boxArtByRom[entry.rom.boxArtKey()] == null,
                     useCoverArt = useCoverArt,
                     showAchievementBadge = entry.rom.retroAchievementsHash in confirmedAchievementHashes,
                     onClick = { onRomClick(entry.rom) },
@@ -502,7 +518,7 @@ private fun ListContent(
     state: RomBrowserUiState,
     listState: LazyListState,
     coverByUri: Map<String, String>,
-    boxArtByUri: Map<String, String>,
+    boxArtByRom: Map<String, String>,
     useCoverArt: Boolean,
     allowConfiguration: Boolean,
     confirmedAchievementHashes: Set<String>,
@@ -523,6 +539,7 @@ private fun ListContent(
     onSortSelected: (SortingMode) -> Unit,
     onNavigateUp: () -> Unit,
     onRomVisible: (Rom) -> Unit,
+    invite: @Composable () -> Unit,
 ) {
     RomListOverscrollProvider {
         LazyColumn(
@@ -543,6 +560,7 @@ private fun ListContent(
                 FilterChipsRow(
                     selected = state.filter,
                     onFilterSelected = onFilterSelected,
+                    trailing = invite,
                 )
             }
             if (showContinueShelf) {
@@ -550,7 +568,7 @@ private fun ListContent(
                     ContinuePlayingShelf(
                         roms = state.continuePlaying,
                         coverByUri = coverByUri,
-                        boxArtByUri = boxArtByUri,
+                        boxArtByRom = boxArtByRom,
                         useCoverArt = useCoverArt,
                         onRomClicked = onRomClick,
                         onRomLongPressed = onRomLongPress,
@@ -595,14 +613,14 @@ private fun ListContent(
                         ).cancelDpadDownIf(index == state.entries.lastIndex),
                     )
                     is RomBrowserEntry.RomItem -> {
-                        LaunchedEffect(entry.rom.uri, entry.rom.config.iconSource, useCoverArt) {
+                        LaunchedEffect(entry.rom.boxArtKey(), entry.rom.config.iconSource, useCoverArt) {
                             onRomVisible(entry.rom)
                         }
                         RomListRow(
                             rom = entry.rom,
                             coverUrl = coverByUri[entry.rom.uri.toString()],
-                            boxArtUrl = boxArtByUri[entry.rom.uri.toString()]?.takeIf { it.isNotEmpty() },
-                            boxArtLoading = boxArtByUri[entry.rom.uri.toString()] == null,
+                            boxArtUrl = boxArtByRom[entry.rom.boxArtKey()]?.takeIf { it.isNotEmpty() },
+                            boxArtLoading = boxArtByRom[entry.rom.boxArtKey()] == null,
                             useCoverArt = useCoverArt,
                             allowConfiguration = allowConfiguration && !entry.rom.isInstalledDsiWareShortcut,
                             showAchievementBadge = entry.rom.retroAchievementsHash in confirmedAchievementHashes,

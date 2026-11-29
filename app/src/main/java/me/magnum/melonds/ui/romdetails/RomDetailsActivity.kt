@@ -1,5 +1,6 @@
 package me.magnum.melonds.ui.romdetails
 
+import me.magnum.melonds.ui.romlist.boxart.boxArtKey
 import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
@@ -65,7 +66,6 @@ class RomDetailsActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        externalInfoController.attach()
         externalInfoController.setContent {
             val rom = romDetailsViewModel.rom.collectAsState().value
             val achievement = focusedAchievement.collectAsState().value
@@ -80,7 +80,7 @@ class RomDetailsActivity : AppCompatActivity() {
                 )
                 else -> {
                     val raCoverUrl by romDetailsViewModel.raCoverUrl.collectAsState()
-                    val boxArtUrl by produceState<String?>(initialValue = null, rom.uri, rom.config.iconSource) {
+                    val boxArtUrl by produceState<String?>(initialValue = null, rom.boxArtKey(), rom.config.iconSource) {
                         value = if (rom.config.iconSource == RomIconSource.DEFAULT) {
                             runCatching { boxArtRepository.getBoxArtUrl(rom) }.getOrNull()
                         } else null
@@ -95,14 +95,15 @@ class RomDetailsActivity : AppCompatActivity() {
         }
     }
 
-    override fun onStop() {
-        externalInfoController.detach()
-        super.onStop()
-    }
-
     override fun onResume() {
         super.onResume()
+        externalInfoController.attach()
         romRetroAchievementsViewModel.refreshOfflineAchievementsStatus()
+    }
+
+    override fun onPause() {
+        externalInfoController.detach()
+        super.onPause()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -132,7 +133,7 @@ class RomDetailsActivity : AppCompatActivity() {
             val retroAchievementsUiState by romRetroAchievementsViewModel.uiState.collectAsState()
             val offlineAchievementsUiState by romRetroAchievementsViewModel.offlineAchievementsUiState.collectAsState()
 
-            val boxArtUrl by produceState<String?>(initialValue = null, rom.uri, rom.config.iconSource) {
+            val boxArtUrl by produceState<String?>(initialValue = null, rom.boxArtKey(), rom.config.iconSource) {
                 value = if (rom.config.iconSource == RomIconSource.DEFAULT) {
                     runCatching { boxArtRepository.getBoxArtUrl(rom) }.getOrNull()
                 } else null

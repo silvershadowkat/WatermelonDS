@@ -29,6 +29,7 @@ import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
 import me.magnum.melonds.common.retroarch.RetroArchShaderPreset
 import me.magnum.melonds.common.retroarch.RetroArchShaderRootResolver
+import me.magnum.melonds.domain.model.layout.ScreenGap
 import me.magnum.melonds.domain.model.FrameskipMode
 import me.magnum.melonds.domain.model.FrameskipConfiguration
 import me.magnum.melonds.domain.model.RetroArchShaderSource
@@ -102,7 +103,9 @@ class SharedPreferencesSettingsRepository(
         private const val TAG = "SPSettingsRepository"
         private const val CONTROLLER_CONFIG_FILE = "controller_config.json"
         private const val KEY_EXTERNAL_DISPLAY_MODE = "external_display_mode"
+        private const val KEY_SCREEN_GAP = "screen_gap"
         private const val KEY_DUAL_SCREEN_PRESET = "dual_screen_preset"
+        private const val KEY_SAME_SCREEN_SIZE = "same_screen_size"
         private const val KEY_DUAL_SCREEN_INTEGER_SCALE = "dual_screen_integer_scale"
         private const val KEY_DUAL_SCREEN_INTERNAL_FILL = "dual_screen_internal_fill_height"
         private const val KEY_DUAL_SCREEN_EXTERNAL_FILL = "dual_screen_external_fill_height"
@@ -374,6 +377,7 @@ class SharedPreferencesSettingsRepository(
             lowLatencyEnabled = preferences.getBoolean("video_low_latency", false),
             rtcOffsetMinutes = preferences.getInt("rtc_offset_minutes", 0).coerceIn(-1440, 1440),
             wfcSettingsPath = preferences.getString("wfc_settings_file", null),
+            micGain = preferences.getInt("mic_gain", 1).coerceIn(1, 10),
         )
     }
 
@@ -703,23 +707,20 @@ class SharedPreferencesSettingsRepository(
     }
 
     override fun getVulkanDriverConfiguration(nativeLibraryDir: String): VulkanDriverConfiguration {
-        val selectedDriver = getSelectedVulkanDriver()?.withResolvedRuntimePath()
-        val requestedMode = getVulkanDriverMode()
-        val useCustomDriver = requestedMode == VulkanDriverMode.CUSTOM &&
-            selectedDriver != null &&
-            AdrenoVulkanDriverSupport.isSupported(context)
+        val selectedDriver = if (getVulkanDriverMode() == VulkanDriverMode.CUSTOM &&
+            AdrenoVulkanDriverSupport.supportsCustomDrivers(context)) {
+            getSelectedVulkanDriver()?.withResolvedRuntimePath()
+        } else null
         val tmpDir = File(context.cacheDir, "adrenotools/tmp").apply { mkdirs() }
 
         return VulkanDriverConfiguration(
-            mode = if (useCustomDriver) VulkanDriverMode.CUSTOM else VulkanDriverMode.SYSTEM,
+            mode = if (selectedDriver != null) VulkanDriverMode.CUSTOM else VulkanDriverMode.SYSTEM,
             tmpLibDir = tmpDir.absolutePath,
             hookLibDir = nativeLibraryDir,
-            customDriverDir = selectedDriver
-                ?.takeIf { useCustomDriver }
-                ?.driverDir
+            customDriverDir = selectedDriver?.driverDir
                 ?.let { if (it.endsWith(File.separator)) it else it + File.separator },
-            customDriverName = selectedDriver?.takeIf { useCustomDriver }?.driverName,
-            customDriverDisplayName = selectedDriver?.takeIf { useCustomDriver }?.displayName,
+            customDriverName = selectedDriver?.driverName,
+            customDriverDisplayName = selectedDriver?.displayName,
         )
     }
 
@@ -825,17 +826,10 @@ class SharedPreferencesSettingsRepository(
         return getInstalledVulkanDrivers().firstOrNull { it.id == selectedId }
     }
 
-    private fun VulkanDriverInfo.withResolvedRuntimePath(): VulkanDriverInfo {
-        if (File(driverDir, driverName).isFile) {
-            return this
-        }
-
-        val repairedDriverFile = File(context.filesDir, "adreno-drivers")
-            .walkTopDown()
-            .firstOrNull { it.isFile && it.name == driverName }
-            ?: return this
-
-        return copy(driverDir = repairedDriverFile.parentFile?.absolutePath ?: driverDir)
+    private fun VulkanDriverInfo.withResolvedRuntimePath(): VulkanDriverInfo? {
+        val library = AdrenoVulkanDriverManager.resolveInstalledLibrary(File(context.filesDir, "adreno-drivers"), this)
+            ?: return null
+        return copy(driverDir = library.parent ?: return null)
     }
 
     private fun parseVulkanDrivers(text: String): List<VulkanDriverInfo> {
@@ -1396,6 +1390,12 @@ class SharedPreferencesSettingsRepository(
         }
     }
 
+    override fun getScreenGap() = getEnumPreference(KEY_SCREEN_GAP, ScreenGap.OFF)
+
+    override fun setScreenGap(gap: ScreenGap) {
+        preferences.edit { putString(KEY_SCREEN_GAP, gap.name.lowercase()) }
+    }
+
     override fun getDualScreenPreset(): DualScreenPreset {
         return getEnumPreference(KEY_DUAL_SCREEN_PRESET, DualScreenPreset.OFF)
     }
@@ -1404,6 +1404,16 @@ class SharedPreferencesSettingsRepository(
         return getOrCreatePreferenceSharedFlow(KEY_DUAL_SCREEN_PRESET) {
             getDualScreenPreset()
         }
+    }
+
+    override fun isSameScreenSizeEnabled() = preferences.getBoolean(KEY_SAME_SCREEN_SIZE, false)
+
+    override fun observeSameScreenSizeEnabled() = getOrCreatePreferenceSharedFlow(KEY_SAME_SCREEN_SIZE) {
+        isSameScreenSizeEnabled()
+    }
+
+    override fun setSameScreenSizeEnabled(enabled: Boolean) {
+        preferences.edit { putBoolean(KEY_SAME_SCREEN_SIZE, enabled) }
     }
 
     override fun isDualScreenIntegerScaleEnabled(): Boolean {
@@ -1957,7 +1967,7 @@ class SharedPreferencesSettingsRepository(
             renderer = renderer,
             videoFiltering = effectiveFiltering,
             threadedRendering = threadedRendering,
-            internalResolutionScaling = romConfig.internalResolutionScaling ?: baseConfiguration.resolutionScaling,
+            internalResolutionScaling = romConfig.internalResolutionScaling ?: baseConfiguration.internalResolutionScaling,
             retroArchShader = if (effectiveFiltering == VideoFiltering.RETROARCH) retroArchShader else EmptyRetroArchShaderConfiguration,
         )
     }

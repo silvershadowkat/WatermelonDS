@@ -1,8 +1,9 @@
 # ModDeck additions
 
-Based on WatermelonDS 0.8.0.rc3, upstream commit
-`9bd6a0db59f944cda961e1df7f6e692eb6d4e65b`.
-The melonDS core revision is unchanged. The application ID is
+Based on WatermelonDS 0.8.0 stable, upstream commit
+`1912886c4238c00b66906a2442d560ce5e852eeb`.
+The melonDS core is pinned to upstream revision
+`a5af2cadc45243bf8da6ac0b26a43c7ea26c66e3`. The application ID is
 `me.magnum.melondualds.moddeck`, so installation preserves the original app.
 ROMs, BIOS, firmware and third-party drivers are not included in the APK.
 
@@ -51,14 +52,15 @@ to the same native DS pixel. Provenance is checked during the existing color
 fetches instead of a second neighborhood scan. This preserves the four-tap
 resampling and reduces duplicated shader work.
 
-The existing Adreno driver chooser is also routed through the standard
-preference-dialog callback, preventing two stacked dialogs from leaving the
-selected driver unchanged. Driver ZIP import remains the upstream mechanism.
+The Adreno driver chooser now uses upstream's standard preference dialog
+and persistence callback; the RC3 duplicate-dialog workaround is no longer
+needed. GitHub builds retain custom driver ZIP import and selection.
 
 ## Touch controls
 
 Portrait defaults place the top screen at the top and the touchscreen directly
-below, preserving 4:3 with no gap. Controls occupy the remaining area. Shorter
+below, preserving 4:3 with no gap by default. Upstream's optional screen-gap,
+foldable and dual-screen features are retained. Controls occupy the remaining area. Shorter
 displays reduce both screens uniformly to leave room for controls.
 
 The DS-style D-pad tilts toward the thumb. Its four short arm lines turn red

@@ -1,5 +1,9 @@
 package me.magnum.melonds.ui.emulator
 
+import me.magnum.melonds.multiplayer.phantom.PhantomPlayer
+import me.magnum.melonds.multiplayer.MultiplayerSession
+import me.magnum.melonds.multiplayer.MultiplayerRoom
+
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.net.Uri
@@ -67,6 +71,7 @@ import me.magnum.melonds.common.retroachievements.RetroAchievementsEndpointStora
 import me.magnum.melonds.database.daos.RetroAchievementsDao
 import me.magnum.melonds.database.entities.retroachievements.RAUserAchievementEntity
 import me.magnum.melonds.debug.DebugCommandStateStore
+import me.magnum.melonds.domain.model.layout.ScreenGap
 import me.magnum.melonds.domain.model.Cheat
 import me.magnum.melonds.domain.model.ConsoleType
 import me.magnum.melonds.domain.model.DualScreenPreset
@@ -75,8 +80,6 @@ import me.magnum.melonds.domain.model.RomInfo
 import me.magnum.melonds.domain.model.RuntimeBackground
 import me.magnum.melonds.domain.model.Rect
 import me.magnum.melonds.domain.model.SaveStateSlot
-import me.magnum.melonds.domain.model.SCREEN_HEIGHT
-import me.magnum.melonds.domain.model.SCREEN_WIDTH
 import me.magnum.melonds.domain.model.ScreenAlignment
 import me.magnum.melonds.domain.model.VideoFiltering
 import me.magnum.melonds.domain.model.VideoRenderer
@@ -120,6 +123,7 @@ import me.magnum.melonds.domain.repositories.BackgroundRepository
 import me.magnum.melonds.domain.repositories.CheatsRepository
 import me.magnum.melonds.domain.repositories.LayoutsRepository
 import me.magnum.melonds.domain.repositories.RetroAchievementsRepository
+import me.magnum.melonds.domain.repositories.FrontendRomLookup
 import me.magnum.melonds.domain.repositories.RomsRepository
 import me.magnum.melonds.domain.repositories.SaveStatesRepository
 import me.magnum.melonds.domain.repositories.SettingsRepository
@@ -175,6 +179,10 @@ import me.magnum.melonds.ui.emulator.component.RaRuntimeAuthenticationPolicy
 import me.magnum.melonds.impl.retroachievements.offline.RetroAchievementsImageCacheWarmer
 import me.magnum.melonds.impl.retroachievements.offline.SmartSyncSkipReason
 import me.magnum.melonds.impl.retroachievements.offline.SmartSyncEngine
+import me.magnum.melonds.impl.layout.PhysicalScreenSize
+import me.magnum.melonds.impl.layout.DualScreenPresetConfiguration
+import me.magnum.melonds.impl.layout.computeScaledScreenRect
+import me.magnum.melonds.impl.layout.foldPanels
 import me.magnum.melonds.impl.layout.UILayoutProvider
 import me.magnum.melonds.impl.system.NetworkStatusProvider
 import me.magnum.melonds.ui.emulator.component.RetroAchievementsSubmissionHandler
@@ -199,7 +207,6 @@ import me.magnum.melonds.ui.emulator.model.VulkanCompileProgress
 import me.magnum.melonds.ui.emulator.rewind.model.RewindSaveState
 import me.magnum.melonds.ui.emulator.rom.RomPauseMenuOption
 import me.magnum.melonds.utils.EventSharedFlow
-import me.magnum.melonds.utils.FileUtils
 import me.magnum.rcheevosapi.exception.UserTokenExpiredException
 import me.magnum.rcheevosapi.model.RAAchievement
 import me.magnum.rcheevosapi.model.RAAchievementSet
@@ -214,7 +221,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
-import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -436,7 +442,9 @@ class EmulatorViewModel @Inject constructor(
 
     private val _layout = MutableStateFlow<LayoutConfiguration?>(null)
 
-    private val _currentLayout = uiLayoutProvider.currentLayout.shareIn(viewModelScope, SharingStarted.Lazily)
+    private val foldableWindowDensity = MutableStateFlow<Float?>(null)
+    private val screenGap = MutableStateFlow(settingsRepository.getScreenGap())
+    private val _currentLayout = uiLayoutProvider.currentLayout(screenGap).shareIn(viewModelScope, SharingStarted.Lazily)
 
     private val _runtimeLayout = MutableStateFlow<RuntimeInputLayoutConfiguration?>(null)
     val runtimeLayout = _runtimeLayout.asStateFlow()
@@ -504,6 +512,9 @@ class EmulatorViewModel @Inject constructor(
 
     private val _dualScreenPreset = MutableStateFlow(settingsRepository.getDualScreenPreset())
     val dualScreenPreset = _dualScreenPreset.asStateFlow()
+
+    val sameScreenSizeEnabled = settingsRepository.observeSameScreenSizeEnabled()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, settingsRepository.isSameScreenSizeEnabled())
 
     private val _dualScreenIntegerScaleEnabled = MutableStateFlow(settingsRepository.isDualScreenIntegerScaleEnabled())
     val dualScreenIntegerScaleEnabled = _dualScreenIntegerScaleEnabled.asStateFlow()
@@ -619,32 +630,37 @@ class EmulatorViewModel @Inject constructor(
 
         val launchArgs = LaunchArgs.fromSavedStateHandle(savedStateHandle)
         if (launchArgs != null) {
-            launchEmulator(launchArgs)
+            val player = PhantomPlayer.current
+            if (player == null) {
+                launchEmulator(launchArgs)
+            } else viewModelScope.launch {
+                try {
+                    player.connect()
+                    launchEmulator(launchArgs)
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) {
+                    player.notify(PhantomPlayer.ERROR, e.localizedMessage)
+                    _emulatorState.value = EmulatorState.RomLoadError(e.localizedMessage)
+                }
+            }
         } else {
             _uiEvent.tryEmit(EmulatorUiEvent.CloseEmulator)
         }
     }
 
-    suspend fun isRunningRomLaunch(args: LaunchArgs): Boolean {
-        val running = _emulatorState.value as? EmulatorState.RunningRom ?: return false
-        val requestedUri = when (args) {
+    suspend fun matchesRunningLaunch(args: LaunchArgs): Boolean {
+        val currentState = _emulatorState.value
+        if (currentState is EmulatorState.RunningFirmware) {
+            return args is LaunchArgs.Firmware && args.resumes(currentState.console)
+        }
+        val running = currentState as? EmulatorState.RunningRom ?: return false
+        val matchedUri = when (args) {
             is LaunchArgs.RomObject -> args.rom.uri
-            is LaunchArgs.RomUri -> args.uri
-            is LaunchArgs.RomPath -> null
+            is LaunchArgs.RomUri -> (romsRepository.getFrontendRomAtUri(args.uri) as? FrontendRomLookup.Found)?.rom?.uri
+            is LaunchArgs.RomPath -> (romsRepository.getFrontendRomAtPath(args.path) as? FrontendRomLookup.Found)?.rom?.uri
             is LaunchArgs.Firmware -> return false
         }
-        if (requestedUri == running.rom.uri) return true
-
-        val sameFile = withContext(Dispatchers.IO) {
-            val requestedPath = if (args is LaunchArgs.RomPath) {
-                args.path
-            } else {
-                requestedUri?.let { FileUtils.getAbsolutePathFromSingleUri(context, it) }
-            }
-            requestedPath != null && requestedPath.startsWith("/") &&
-                requestedPath == FileUtils.getAbsolutePathFromSingleUri(context, running.rom.uri)
-        }
-        return sameFile && _emulatorState.value === running
+        return matchedUri == running.rom.uri && _emulatorState.value === running
     }
 
     fun relaunchWithNewArgs(args: LaunchArgs) {
@@ -722,8 +738,10 @@ class EmulatorViewModel @Inject constructor(
     }
 
     fun onRomLaunchValidated(rom: Rom) {
+        val validation = _emulatorState.value as? EmulatorState.ValidatingRom ?: return
+        if (validation.rom.uri != rom.uri) return
         sessionCoroutineScope.launch {
-            launchRom(rom)
+            if (_emulatorState.value === validation) launchRom(rom, validation.saveDirectory)
         }
     }
 
@@ -736,8 +754,8 @@ class EmulatorViewModel @Inject constructor(
     private fun launchEmulator(args: LaunchArgs) {
         when (args) {
             is LaunchArgs.RomObject -> loadRom(args.rom)
-            is LaunchArgs.RomUri -> loadRom(args.uri)
-            is LaunchArgs.RomPath -> loadRom(args.path)
+            is LaunchArgs.RomUri -> loadFrontendRom { romsRepository.getFrontendRomAtUri(args.uri) }
+            is LaunchArgs.RomPath -> loadFrontendRom { romsRepository.getFrontendRomAtPath(args.path) }
             is LaunchArgs.Firmware -> _emulatorState.value = EmulatorState.ValidatingFirmware(args.consoleType)
         }
     }
@@ -746,49 +764,58 @@ class EmulatorViewModel @Inject constructor(
         viewModelScope.launch {
             resetEmulatorState(EmulatorState.LoadingRom())
             sessionCoroutineScope.launch {
-                _emulatorState.value = EmulatorState.ValidatingRom(refreshRomForLaunch(rom))
-            }
-        }
-    }
-
-    private suspend fun refreshRomForLaunch(rom: Rom): Rom {
-        return romsRepository.getRomAtUri(rom.uri) ?: rom
-    }
-
-    private fun loadRom(romUri: Uri) {
-        viewModelScope.launch {
-            resetEmulatorState(EmulatorState.LoadingRom())
-            sessionCoroutineScope.launch {
-                val rom = romsRepository.getRomAtUri(romUri)
-                if (rom != null) {
-                    _emulatorState.value = EmulatorState.ValidatingRom(rom)
+                val refreshedRom = refreshRomForLaunch(rom)
+                _emulatorState.value = if (refreshedRom != null) {
+                    EmulatorState.ValidatingRom(refreshedRom)
                 } else {
-                    _emulatorState.value = EmulatorState.RomNotFoundError(romUri.toString())
+                    EmulatorState.RomNotFoundError(rom.uri.toString())
                 }
             }
         }
     }
 
-    private fun loadRom(romPath: String) {
+    private suspend fun refreshRomForLaunch(rom: Rom): Rom? {
+        return romsRepository.getRomAtUri(rom.uri) ?: rom.takeUnless { it.metadataPending }
+    }
+
+    private fun loadFrontendRom(resolve: suspend () -> FrontendRomLookup) {
         viewModelScope.launch {
             resetEmulatorState(EmulatorState.LoadingRom())
             sessionCoroutineScope.launch {
-                val rom = romsRepository.getRomAtPath(romPath)
-                if (rom != null) {
-                    _emulatorState.value = EmulatorState.ValidatingRom(rom)
-                } else {
-                    _emulatorState.value = EmulatorState.RomNotFoundError(romPath)
-                }
+                _emulatorState.value = frontendRomLaunchState(resolve())
             }
         }
     }
 
-    private suspend fun launchRom(rom: Rom) = coroutineScope {
+    private fun frontendRomLaunchState(lookup: FrontendRomLookup): EmulatorState {
+        val message = when (lookup) {
+            is FrontendRomLookup.Found -> {
+                val saveDirectory = if (settingsRepository.saveNextToRomFile()) {
+                    lookup.rom.parentTreeUri
+                } else {
+                    settingsRepository.getSaveFileDirectory()
+                }
+                if (saveDirectory != null) return EmulatorState.ValidatingRom(lookup.rom, saveDirectory)
+                context.getString(R.string.frontend_save_missing_directory)
+            }
+            is FrontendRomLookup.NameNotFound -> {
+                val directories = lookup.searchedDirectories.joinToString("\n").ifEmpty {
+                    context.getString(R.string.frontend_no_readable_rom_folders)
+                }
+                context.getString(R.string.frontend_rom_name_not_found, lookup.name, directories)
+            }
+            is FrontendRomLookup.AmbiguousName -> context.getString(R.string.frontend_rom_name_ambiguous, lookup.name)
+            FrontendRomLookup.UnverifiedLocation -> context.getString(R.string.frontend_rom_unverified_location)
+        }
+        return EmulatorState.FrontendSaveSelectionRequired(message)
+    }
+
+    private suspend fun launchRom(rom: Rom, saveDirectory: Uri?) = coroutineScope {
         try {
             _emulatorState.value = EmulatorState.LoadingRom()
             currentRom = rom
             activeRomConfig.value = rom
-            val isRetroAchievementsEnabledForLaunch = isRetroAchievementsEnabledForLaunch(rom)
+            val isRetroAchievementsEnabledForLaunch = PhantomPlayer.current == null && isRetroAchievementsEnabledForLaunch(rom)
             val endpointSnapshot = if (isRetroAchievementsEnabledForLaunch) {
                 retroAchievementsEndpointProvider.beginSession()
             } else {
@@ -853,7 +880,7 @@ class EmulatorViewModel @Inject constructor(
 
             val cheats = getRomInfo(rom)?.let { getRomEnabledCheats(it) } ?: emptyList()
             confirmRetroArchShaderCompile(rom.config)
-            val result = emulatorManager.loadRom(rom, cheats)
+            val result = emulatorManager.loadRom(rom, cheats, saveDirectory)
             when (result) {
                 is RomLaunchResult.LaunchFailedRomNotFound,
                 is RomLaunchResult.LaunchFailedRomNotSupported,
@@ -870,7 +897,7 @@ class EmulatorViewModel @Inject constructor(
                     maybeAutoLoadStateOnLaunch(rom)
                     DebugCommandStateStore.onRunningRomReady(rom.uri, rom.name)
                     startTrackingFps()
-                    startTrackingPlayTime(rom)
+                    if (PhantomPlayer.current == null) startTrackingPlayTime(rom)
                 }
             }
         } catch (exception: Throwable) {
@@ -1231,6 +1258,10 @@ class EmulatorViewModel @Inject constructor(
         return settingsRepository.shouldIgnoreDisplayCutoutInLayouts()
     }
 
+    fun setFoldableWindowDensity(density: Float) {
+        foldableWindowDensity.value = density
+    }
+
     fun setScreenFolds(folds: List<ScreenFold>) {
         uiLayoutProvider.updateFolds(folds)
     }
@@ -1248,6 +1279,13 @@ class EmulatorViewModel @Inject constructor(
         _dualScreenPreset.value = preset
         settingsRepository.setDualScreenPreset(preset)
     }
+
+    fun setScreenGap(gap: ScreenGap) {
+        settingsRepository.setScreenGap(gap)
+        screenGap.value = gap
+    }
+
+    fun setSameScreenSizeEnabled(enabled: Boolean) = settingsRepository.setSameScreenSizeEnabled(enabled)
 
     fun setDualScreenIntegerScaleEnabled(enabled: Boolean) {
         _dualScreenIntegerScaleEnabled.value = enabled
@@ -1702,12 +1740,15 @@ class EmulatorViewModel @Inject constructor(
 
     fun pauseEmulator(showPauseMenu: Boolean) {
         sessionCoroutineScope.launch {
-            emulatorManager.pauseEmulator()
+            val shouldPause = !showPauseMenu || !MultiplayerSession.active
+            if (shouldPause) {
+                emulatorManager.pauseEmulator()
+            }
             if (showPauseMenu) {
                 val rendererDebugToolsEnabled = settingsRepository.isRendererDebugToolsEnabled().firstOrNull() == true
                 val pauseOptions = when (_emulatorState.value) {
                     is EmulatorState.RunningRom -> {
-                        RomPauseMenuOption.entries.filter {
+                        if (PhantomPlayer.current != null) listOf(RomPauseMenuOption.EXIT) else RomPauseMenuOption.entries.filter {
                             filterRomPauseMenuOption(it, rendererDebugToolsEnabled)
                         }
                     }
@@ -1735,6 +1776,7 @@ class EmulatorViewModel @Inject constructor(
                             PauseMenu(
                                 options = pauseOptions,
                                 labelOverrides = labelOverrides,
+                                isPaused = shouldPause || DebugCommandStateStore.isDebugPauseHeld(),
                             ),
                         ),
                     )
@@ -1788,6 +1830,17 @@ class EmulatorViewModel @Inject constructor(
                 emulatorManager.resetEmulator()
                 _achievementsEvent.emit(RAEventUi.Reset)
             }
+        }
+    }
+
+    fun cancelRomLaunch() {
+        val session = sessionCoroutineScope.coroutineContext[Job] ?: return
+        if (!session.isActive) return
+        session.cancel()
+        viewModelScope.launch {
+            session.join()
+            withContext(Dispatchers.IO) { emulatorManager.stopEmulator() }
+            _uiEvent.emit(EmulatorUiEvent.CloseEmulator)
         }
     }
 
@@ -2109,6 +2162,8 @@ class EmulatorViewModel @Inject constructor(
     }
 
     fun onPauseMenuOptionSelected(option: PauseMenuOption) {
+        if ((option == RomPauseMenuOption.SAVE_STATE || option == RomPauseMenuOption.LOAD_STATE
+                || option == RomPauseMenuOption.REWIND) && multiplayerOperationBlocked()) return
         when (option) {
             is RomPauseMenuOption -> {
                 when (option) {
@@ -2186,6 +2241,7 @@ class EmulatorViewModel @Inject constructor(
                     }
                     RomPauseMenuOption.VIEW_ACHIEVEMENTS -> _uiEvent.tryEmit(EmulatorUiEvent.ShowAchievementList)
                     RomPauseMenuOption.SYNC_RETRO_ACHIEVEMENTS -> syncPendingRaSubmissionsFromPauseMenu()
+                    RomPauseMenuOption.SCREEN_GAP -> _uiEvent.tryEmit(EmulatorUiEvent.ShowScreenGap(screenGap.value))
                     RomPauseMenuOption.PRESETS -> _uiEvent.tryEmit(EmulatorUiEvent.ShowDualScreenPresets)
                     RomPauseMenuOption.RENDERER_DEBUG -> _uiEvent.tryEmit(EmulatorUiEvent.ShowRendererDebugMenu)
                     RomPauseMenuOption.RESET -> resetEmulator()
@@ -2227,6 +2283,7 @@ class EmulatorViewModel @Inject constructor(
     }
 
     fun onOpenRewind() {
+        if (multiplayerOperationBlocked()) return
         if (!settingsRepository.isRewindEnabled()) {
             _toastEvent.tryEmit(ToastEvent.RewindNotEnabled)
             return
@@ -2244,11 +2301,18 @@ class EmulatorViewModel @Inject constructor(
         }
     }
 
-    fun onFastForwardToggleRequested(): Boolean {
+    private fun multiplayerOperationBlocked(): Boolean {
+        if (!MultiplayerSession.active) return false
+        _toastEvent.tryEmit(ToastEvent.MultiplayerOperationUnavailable)
         return true
     }
 
+    fun onFastForwardToggleRequested(): Boolean {
+        return !multiplayerOperationBlocked()
+    }
+
     fun rewindToState(rewindSaveState: RewindSaveState) {
+        if (multiplayerOperationBlocked()) return
         if (!emulatorSession.areSaveStateLoadsAllowed()) {
             _toastEvent.tryEmit(ToastEvent.RewindNotAvailableWhileRAHardcoreModeEnabled)
             return
@@ -2260,6 +2324,7 @@ class EmulatorViewModel @Inject constructor(
     }
 
     fun saveStateToSlot(slot: SaveStateSlot) {
+        if (multiplayerOperationBlocked()) return
         sessionCoroutineScope.launch {
             (_emulatorState.value as? EmulatorState.RunningRom)?.let {
                 emulatorManager.pauseEmulator()
@@ -2275,6 +2340,7 @@ class EmulatorViewModel @Inject constructor(
     }
 
     fun loadStateFromSlot(slot: SaveStateSlot) {
+        if (multiplayerOperationBlocked()) return
         if (!emulatorSession.areSaveStateLoadsAllowed()) {
             _toastEvent.tryEmit(ToastEvent.CannotLoadSaveStatesWhenRAHardcoreIsEnabled)
             return
@@ -2295,6 +2361,7 @@ class EmulatorViewModel @Inject constructor(
     }
 
     fun doQuickSave() {
+        if (multiplayerOperationBlocked()) return
         val currentState = _emulatorState.value
         when (currentState) {
             is EmulatorState.RunningRom -> {
@@ -2317,6 +2384,7 @@ class EmulatorViewModel @Inject constructor(
     }
 
     fun doQuickLoad() {
+        if (multiplayerOperationBlocked()) return
         val currentState = _emulatorState.value
         when (currentState) {
             is EmulatorState.RunningRom -> {
@@ -2384,6 +2452,7 @@ class EmulatorViewModel @Inject constructor(
     }
 
     private suspend fun saveRomState(rom: Rom, slot: SaveStateSlot): Boolean {
+        if (MultiplayerSession.active) return false
         val slotUri = getRomSaveStateUri(rom, slot)
         if (!emulatorManager.saveState(slotUri)) {
             return false
@@ -2399,6 +2468,7 @@ class EmulatorViewModel @Inject constructor(
     }
 
     private suspend fun loadRomState(rom: Rom, slot: SaveStateSlot): Boolean {
+        if (MultiplayerSession.active) return false
         if (!slot.exists) {
             return false
         }
@@ -2568,7 +2638,7 @@ class EmulatorViewModel @Inject constructor(
                 )
             }
 
-            combine(layoutConfiguration, dualScreenPresetConfiguration) { config, dualScreenConfig ->
+            combine(layoutConfiguration, dualScreenPresetConfiguration, sameScreenSizeEnabled, foldableWindowDensity) { config, dualScreenConfig, sameSize, density ->
                 val currentLayoutConfiguration = config.layoutConfiguration
                 val currentLayoutVariant = config.layoutVariant
                 val currentVariant = currentLayoutVariant?.first
@@ -2582,13 +2652,31 @@ class EmulatorViewModel @Inject constructor(
                         config.inputOpacity
                     }
 
-                    val adjustedLayout = applyDualScreenPresetLayoutOverrides(currentLayout, currentVariant, dualScreenConfig)
+                    val automatic = currentLayoutConfiguration.type == LayoutConfiguration.LayoutType.DEFAULT
+                    val matchSize = sameSize && automatic
+                    val foldPanels = currentVariant.foldPanels(
+                        density, dualScreenConfig.preset != DualScreenPreset.OFF, automatic,
+                        if (automatic && density != null) (screenGap.value.dp * density).roundToInt() else 0,
+                    )
+                    val foldedLayout = foldPanels?.applyPreset(currentLayout, dualScreenConfig, matchSize)
+                    val matchedLayout = if (foldPanels == null && matchSize) {
+                        val preset = dualScreenConfig.preset
+                        PhysicalScreenSize.matchLayout(
+                            context, currentLayout, currentVariant,
+                            dualScreenConfig.internalAlignmentOverride ?: preset.defaultInternalAlignment().takeUnless { preset == DualScreenPreset.OFF },
+                            dualScreenConfig.externalAlignmentOverride ?: preset.defaultExternalAlignment().takeUnless { preset == DualScreenPreset.OFF },
+                        )
+                    } else null
+                    val adjustedLayout = foldedLayout ?: matchedLayout ?: applyDualScreenPresetLayoutOverrides(currentLayout, currentVariant, dualScreenConfig)
                     RuntimeInputLayoutConfiguration(
                         softInputBehaviour = config.softInputBehaviour,
                         softInputOpacity = opacity,
                         isHapticFeedbackEnabled = config.isHapticFeedbackEnabled,
                         layoutOrientation = currentLayoutConfiguration.orientation,
-                        layout = adjustedLayout,
+                        layout = foldPanels?.keepComponentsOffSeam(adjustedLayout) ?: adjustedLayout,
+                        supportsScreenGap = currentVariant.supportsScreenGap(currentLayoutConfiguration.type),
+                        foldOrientation = foldPanels?.takeIf { it.recommended == null }?.orientation,
+                        foldPreset = dualScreenConfig.preset.takeIf { foldedLayout != null && it != DualScreenPreset.OFF },
                     )
                 }
             }.collect(_runtimeLayout)
@@ -2601,18 +2689,6 @@ class EmulatorViewModel @Inject constructor(
         val softInputBehaviour: SoftInputBehaviour,
         val isHapticFeedbackEnabled: Boolean,
         val inputOpacity: Int,
-    )
-
-    private data class DualScreenPresetConfiguration(
-        val preset: DualScreenPreset,
-        val integerScale: Boolean,
-        val keepAspectRatio: Boolean,
-        val internalFillHeight: Boolean,
-        val internalFillWidth: Boolean,
-        val externalFillHeight: Boolean,
-        val externalFillWidth: Boolean,
-        val internalAlignmentOverride: ScreenAlignment?,
-        val externalAlignmentOverride: ScreenAlignment?,
     )
 
     private fun applyDualScreenPresetLayoutOverrides(layout: UILayout, variant: UILayoutVariant, config: DualScreenPresetConfiguration): UILayout {
@@ -2693,60 +2769,6 @@ class EmulatorViewModel @Inject constructor(
         return screenLayout.copy(components = updatedComponents)
     }
 
-    private fun computeScaledScreenRect(
-        availableWidth: Int,
-        availableHeight: Int,
-        integerScale: Boolean,
-        keepAspectRatio: Boolean,
-        fillHeight: Boolean,
-        fillWidth: Boolean,
-        alignment: ScreenAlignment,
-    ): Rect {
-        val (baseWidth, baseHeight) = when {
-            integerScale -> computeIntegerScaleDimensions(availableWidth, availableHeight)
-            keepAspectRatio -> computeAspectRatioDimensions(availableWidth, availableHeight)
-            else -> availableWidth to availableHeight
-        }
-
-        val scaledWidth = if (fillWidth) availableWidth else baseWidth
-        val scaledHeight = if (fillHeight) availableHeight else baseHeight
-
-        val left = ((availableWidth - scaledWidth) / 2f).roundToInt().coerceAtLeast(0)
-        val top = when (alignment) {
-            ScreenAlignment.TOP -> 0
-            ScreenAlignment.CENTER -> ((availableHeight - scaledHeight) / 2f).roundToInt().coerceAtLeast(0)
-            ScreenAlignment.BOTTOM -> (availableHeight - scaledHeight).coerceAtLeast(0)
-        }
-
-        return Rect(left, top, scaledWidth.coerceAtLeast(1), scaledHeight.coerceAtLeast(1))
-    }
-
-    private fun computeIntegerScaleDimensions(availableWidth: Int, availableHeight: Int): Pair<Int, Int> {
-        val widthScale = availableWidth / SCREEN_WIDTH
-        val heightScale = availableHeight / SCREEN_HEIGHT
-        val maxIntegerScale = min(widthScale, heightScale)
-        val scale = if (maxIntegerScale <= 0) {
-            min(
-                availableWidth.toFloat() / SCREEN_WIDTH,
-                availableHeight.toFloat() / SCREEN_HEIGHT,
-            )
-        } else {
-            maxIntegerScale.toFloat()
-        }
-        val width = (SCREEN_WIDTH * scale).roundToInt().coerceAtLeast(1).coerceAtMost(availableWidth)
-        val height = (SCREEN_HEIGHT * scale).roundToInt().coerceAtLeast(1).coerceAtMost(availableHeight)
-        return width to height
-    }
-
-    private fun computeAspectRatioDimensions(availableWidth: Int, availableHeight: Int): Pair<Int, Int> {
-        val widthRatio = availableWidth.toFloat() / SCREEN_WIDTH
-        val heightRatio = availableHeight.toFloat() / SCREEN_HEIGHT
-        val scale = min(widthRatio, heightRatio)
-        val width = (SCREEN_WIDTH * scale).roundToInt().coerceAtLeast(1).coerceAtMost(availableWidth)
-        val height = (SCREEN_HEIGHT * scale).roundToInt().coerceAtLeast(1).coerceAtMost(availableHeight)
-        return width to height
-    }
-
     private fun resetEmulatorState(newState: EmulatorState) {
         retroAchievementsEndpointProvider.endSession()
         raBootstrapJob?.cancel()
@@ -2825,6 +2847,12 @@ class EmulatorViewModel @Inject constructor(
                                 if (!didReceiveRendererInitFailure) {
                                     _toastEvent.tryEmit(ToastEvent.InternalError)
                                 }
+                            }
+                            EmulatorEvent.Stop.Reason.WirelessUnsupported -> {
+                                runCatching { MultiplayerRoom.leave() }.onFailure {
+                                    Log.e("Multiplayer", "Could not close unsupported wireless room", it)
+                                }
+                                _toastEvent.tryEmit(ToastEvent.WirelessUnsupported)
                             }
                             EmulatorEvent.Stop.Reason.PowerOff -> { /* no-op */ }
                         }
@@ -2956,7 +2984,8 @@ class EmulatorViewModel @Inject constructor(
                 }
             }.combine(isRetroArchShaderDeclinedForSession) { configuration, declined ->
                 configuration to declined
-            }.collectLatest { (it, declined) ->
+            }.collectLatest { (requested, declined) ->
+                val it = MultiplayerSession.configureRenderer(requested)
                 val dropShader = declined && it.videoFiltering == VideoFiltering.RETROARCH
                 _runtimeRendererConfiguration.value = RuntimeRendererConfiguration(
                     renderer = it.renderer,
@@ -2980,7 +3009,7 @@ class EmulatorViewModel @Inject constructor(
             } else {
                 settingsRepository.observeRenderConfiguration(romConfig).first()
             }
-        }.getOrNull() ?: return
+        }.getOrNull()?.let(MultiplayerSession::configureRenderer) ?: return
 
         if (configuration.videoFiltering != VideoFiltering.RETROARCH) {
             return
@@ -6337,8 +6366,13 @@ class EmulatorViewModel @Inject constructor(
             while (isActive) {
                 delay(1.seconds)
                 _currentFps.value = emulatorManager.getFps().roundToInt()
-                val configuredIr = settingsRepository.getVideoInternalResolutionScalingValue()
-                val renderedIr = emulatorManager.getVulkanRenderedInternalResolution().takeIf { it > 0 } ?: configuredIr
+                val configuration = _runtimeRendererConfiguration.value ?: continue
+                val configuredIr = configuration.resolutionScaling
+                val renderedIr = if (configuration.renderer == VideoRenderer.VULKAN) {
+                    emulatorManager.getVulkanRenderedInternalResolution().takeIf { it > 0 } ?: configuredIr
+                } else {
+                    configuredIr
+                }
                 _renderedInternalResolution.value = renderedIr to configuredIr
             }
         }
@@ -6421,6 +6455,7 @@ class EmulatorViewModel @Inject constructor(
             RomPauseMenuOption.CHEATS -> emulatorSession.areCheatsEnabled()
             RomPauseMenuOption.VIEW_ACHIEVEMENTS -> emulatorSession.isRetroAchievementsEnabledForSession()
             RomPauseMenuOption.SYNC_RETRO_ACHIEVEMENTS -> buildRaPendingSyncMenuState().isVisible
+            RomPauseMenuOption.SCREEN_GAP -> _runtimeLayout.value?.supportsScreenGap == true
             RomPauseMenuOption.RENDERER_DEBUG -> rendererDebugToolsEnabled
             else -> true
         }

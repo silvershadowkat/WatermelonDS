@@ -1,5 +1,6 @@
 package me.magnum.melonds.ui.romlist
 
+import me.magnum.melonds.ui.romlist.boxart.boxArtKey
 import android.app.SearchManager
 import android.content.Intent
 import android.graphics.Color
@@ -225,6 +226,10 @@ class RomListActivity : AppCompatActivity() {
                     viewModel.cycleFilter(forward = true)
                     return true
                 }
+                KeyEvent.KEYCODE_BUTTON_SELECT -> {
+                    if (event.repeatCount == 0) openMultiplayer()
+                    return true
+                }
             }
         }
         return super.dispatchKeyEvent(event)
@@ -243,7 +248,6 @@ class RomListActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         viewModel.refreshInstalledDsiWareShortcuts()
-        externalInfoController.attach()
         externalInfoController.setContent {
             val highlighted = highlightedRom.collectAsState().value
             val browser = viewModel.browserState.collectAsState().value
@@ -251,13 +255,13 @@ class RomListActivity : AppCompatActivity() {
                 (it as? RomBrowserEntry.RomItem)?.rom?.takeIf { current -> current.uri == highlighted?.uri }
             } ?: browser.continuePlaying.firstOrNull { it.uri == highlighted?.uri } ?: highlighted
             if (rom != null) {
-                val boxArtByUri = viewModel.boxArtByUri.collectAsState().value
+                val boxArtByRom = viewModel.boxArtByRom.collectAsState().value
                 val raCoverByUri = viewModel.raCoverByUri.collectAsState().value
                 val useCoverArt = viewModel.romCoversEnabled.collectAsState().value
                 val iconSource = rom.config.iconSource.resolve(useCoverArt)
                 me.magnum.melonds.ui.common.ExternalLibraryGameInfo(
                     rom = rom.copy(config = rom.config.copy(iconSource = iconSource)),
-                    boxArtUrl = boxArtByUri[rom.uri.toString()]?.takeIf {
+                    boxArtUrl = boxArtByRom[rom.boxArtKey()]?.takeIf {
                         it.isNotEmpty() && iconSource == RomIconSource.DEFAULT
                     },
                     raCoverUrl = raCoverByUri[rom.uri.toString()],
@@ -268,9 +272,14 @@ class RomListActivity : AppCompatActivity() {
         }
     }
 
-    override fun onStop() {
+    override fun onResume() {
+        super.onResume()
+        externalInfoController.attach()
+    }
+
+    override fun onPause() {
         externalInfoController.detach()
-        super.onStop()
+        super.onPause()
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -336,6 +345,10 @@ class RomListActivity : AppCompatActivity() {
                 launchFirmware(ConsoleType.DSi)
                 return true
             }
+            R.id.action_multiplayer -> {
+                startActivity(Intent(this, me.magnum.melonds.multiplayer.MultiplayerActivity::class.java))
+                return true
+            }
             R.id.action_dsiware_manager -> {
                 val intent = Intent(this, DSiWareManagerActivity::class.java)
                 startActivity(intent)
@@ -356,6 +369,11 @@ class RomListActivity : AppCompatActivity() {
 
     internal fun bootFirmware(consoleType: ConsoleType) {
         launchFirmware(consoleType)
+    }
+
+    internal fun openMultiplayer(join: String? = null) {
+        startActivity(Intent(this, me.magnum.melonds.multiplayer.MultiplayerActivity::class.java)
+            .putExtra(me.magnum.melonds.multiplayer.MultiplayerActivity.EXTRA_JOIN, join))
     }
 
     internal fun openDsiWareManager() {

@@ -14,40 +14,21 @@ sealed class LaunchArgs {
     data class RomObject(val rom: Rom) : LaunchArgs()
     data class RomUri(val uri: Uri) : LaunchArgs()
     data class RomPath(val path: String) : LaunchArgs()
-    data class Firmware(val consoleType: ConsoleType) : LaunchArgs()
+    data class Firmware(val consoleType: ConsoleType, val startMultiplayerSession: Boolean = false) : LaunchArgs() {
+        fun resumes(runningConsole: ConsoleType): Boolean = !startMultiplayerSession && consoleType == runningConsole
+    }
 
     companion object {
         fun fromSavedStateHandle(savedStateHandle: SavedStateHandle): LaunchArgs? {
             return if (savedStateHandle.get<Boolean>(EmulatorActivity.KEY_BOOT_FIRMWARE_ONLY) == true) {
                 val consoleTypeParameter = savedStateHandle.get<Int>(EmulatorActivity.KEY_BOOT_FIRMWARE_CONSOLE)
-                if (consoleTypeParameter != null) {
-                    val firmwareConsoleType = ConsoleType.entries[consoleTypeParameter]
-                    Firmware(firmwareConsoleType)
-                } else {
-                    null
+                consoleTypeParameter?.let(ConsoleType.entries::getOrNull)?.let {
+                    Firmware(it, savedStateHandle.get<Boolean>(EmulatorActivity.KEY_START_MULTIPLAYER_FIRMWARE) == true)
                 }
             } else {
-                val romParcelable = savedStateHandle.get<RomParcelable>(EmulatorActivity.KEY_ROM)
-                if (romParcelable != null) {
-                    RomObject(romParcelable.rom)
-                } else {
-                    val uri = when (val uriEntry = savedStateHandle.get<Any>(EmulatorActivity.KEY_URI)) {
-                        is String -> uriEntry.toUri()
-                        is Uri -> uriEntry
-                        else -> null
-                    }
-
-                    if (uri != null) {
-                        RomUri(uri)
-                    } else {
-                        val path = savedStateHandle.get<String>(EmulatorActivity.KEY_PATH)
-                        if (path != null) {
-                            RomPath(path)
-                        } else {
-                            null
-                        }
-                    }
-                }
+                romUri(savedStateHandle.get<Any>(EmulatorActivity.KEY_URI))
+                    ?: savedStateHandle.get<String>(EmulatorActivity.KEY_PATH)?.let(::RomPath)
+                    ?: savedStateHandle.get<RomParcelable>(EmulatorActivity.KEY_ROM)?.rom?.let(::RomObject)
             }
         }
 
@@ -57,35 +38,22 @@ sealed class LaunchArgs {
 
             return if (bootFirmwareOnly) {
                 val consoleTypeParameter = extras.getInt(EmulatorActivity.KEY_BOOT_FIRMWARE_CONSOLE, -1)
-                if (consoleTypeParameter == -1) {
-                    null
-                } else {
-                    val firmwareConsoleType = ConsoleType.entries[consoleTypeParameter]
-                    Firmware(firmwareConsoleType)
+                ConsoleType.entries.getOrNull(consoleTypeParameter)?.let {
+                    Firmware(it, extras.getBoolean(EmulatorActivity.KEY_START_MULTIPLAYER_FIRMWARE, false))
                 }
             } else {
-                val romParcelable = extras?.parcelable<RomParcelable>(EmulatorActivity.KEY_ROM)
-
-                when {
-                    romParcelable?.rom != null -> RomObject(romParcelable.rom)
-                    intent.data != null -> RomUri(intent.data!!)
-                    extras?.containsKey(EmulatorActivity.KEY_PATH) == true -> {
-                        val romPath = extras.getString(EmulatorActivity.KEY_PATH)!!
-                        RomPath(romPath)
-                    }
-                    extras?.containsKey(EmulatorActivity.KEY_URI) == true -> {
-                        @Suppress("DEPRECATION")
-                        val uri = when (val uriEntry = extras.get(EmulatorActivity.KEY_URI)) {
-                            is String -> uriEntry.toUri()
-                            is Uri -> uriEntry
-                            else -> null
-                        }
-
-                        uri?.let { RomUri(it) }
-                    }
-                    else -> null
-                }
+                @Suppress("DEPRECATION")
+                val uri = intent.data ?: extras?.get(EmulatorActivity.KEY_URI)
+                romUri(uri)
+                    ?: extras?.getString(EmulatorActivity.KEY_PATH)?.let(::RomPath)
+                    ?: extras?.parcelable<RomParcelable>(EmulatorActivity.KEY_ROM)?.rom?.let(::RomObject)
             }
+        }
+
+        private fun romUri(uri: Any?): RomUri? = when (uri) {
+            is String -> RomUri(uri.toUri())
+            is Uri -> RomUri(uri)
+            else -> null
         }
     }
 }

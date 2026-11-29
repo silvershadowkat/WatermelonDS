@@ -1,5 +1,8 @@
 package me.magnum.melonds.ui.emulator
 
+import me.magnum.melonds.multiplayer.phantom.PhantomPlayer
+import me.magnum.melonds.multiplayer.MultiplayerSession
+
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -7,6 +10,7 @@ import android.content.res.Configuration
 import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -16,8 +20,10 @@ import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.InputDevice
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.Window
 import android.view.WindowManager
 import android.widget.EditText
@@ -59,13 +65,13 @@ import androidx.lifecycle.viewmodel.MutableCreationExtras
 import androidx.recyclerview.widget.DividerItemDecoration
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import androidx.window.layout.FoldingFeature
-import androidx.window.layout.WindowInfoTracker
 import com.squareup.picasso.Picasso
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -74,6 +80,7 @@ import me.magnum.melonds.MelonEmulator
 import me.magnum.melonds.R
 import me.magnum.melonds.common.PermissionHandler
 import me.magnum.melonds.databinding.ActivityEmulatorBinding
+import me.magnum.melonds.domain.model.layout.ScreenGap
 import me.magnum.melonds.domain.model.ConsoleType
 import me.magnum.melonds.domain.model.ControllerConfiguration
 import me.magnum.melonds.domain.model.DualScreenPreset
@@ -87,7 +94,7 @@ import me.magnum.melonds.domain.model.VideoRenderer
 import me.magnum.melonds.domain.model.retroachievements.RaPendingCounts
 import me.magnum.melonds.domain.model.layout.Insets
 import me.magnum.melonds.domain.model.layout.LayoutComponent
-import me.magnum.melonds.domain.model.layout.ScreenFold
+import me.magnum.melonds.impl.layout.observeSeparatingFolds
 import me.magnum.melonds.domain.model.rom.Rom
 import me.magnum.melonds.domain.model.rom.config.RuntimeMicSource
 import me.magnum.melonds.domain.model.ui.Orientation
@@ -98,18 +105,23 @@ import me.magnum.melonds.impl.ShaderCompatibilityLog
 import me.magnum.melonds.impl.ShaderCompileTimeStore
 import me.magnum.melonds.impl.emulator.LifecycleOwnerProvider
 import me.magnum.melonds.impl.emulator.debug.RendererDebugBridge
+import me.magnum.melonds.domain.model.layout.LayoutDisplay
 import me.magnum.melonds.impl.layout.DeviceLayoutDisplayMapper
 import me.magnum.melonds.impl.layout.SecondaryDisplaySelector
 import me.magnum.melonds.impl.system.AppForegroundStateObserver
 import me.magnum.melonds.parcelables.RomInfoParcelable
 import me.magnum.melonds.parcelables.RomParcelable
 import me.magnum.melonds.ui.cheats.CheatsActivity
+import me.magnum.melonds.ui.romlist.RomListActivity
+import me.magnum.melonds.ui.common.ExternalInfoDisplayController
 import me.magnum.melonds.ui.common.rom.EmulatorLaunchValidatorDelegate
 import me.magnum.melonds.ui.emulator.component.EmulatorOverlayTracker
 import me.magnum.melonds.ui.emulator.component.RaPendingExitContext
 import me.magnum.melonds.ui.emulator.component.RaPendingModalState
 import me.magnum.melonds.ui.emulator.component.RaPendingSyncResult
 import me.magnum.melonds.ui.emulator.input.ConnectedControllerManager
+import me.magnum.melonds.domain.model.rom.config.RomGbaSlotConfig
+import me.magnum.melonds.ui.emulator.input.EmulatorMotionManager
 import me.magnum.melonds.ui.emulator.input.EmulatorRumbleManager
 import me.magnum.melonds.ui.emulator.input.FrontendInputHandler
 import me.magnum.melonds.ui.emulator.input.INativeInputListener
@@ -135,6 +147,7 @@ import me.magnum.melonds.ui.emulator.model.VulkanCompileProgress
 import me.magnum.melonds.ui.emulator.model.VulkanPresentationConfig
 import me.magnum.melonds.ui.emulator.render.ChoreographerFrameRenderer
 import me.magnum.melonds.ui.emulator.render.ChoreographerFrameRendererFactory
+import me.magnum.melonds.ui.emulator.render.GamePanelActivity
 import me.magnum.melonds.ui.emulator.render.ExternalPresentation
 import me.magnum.melonds.ui.emulator.render.FrameRenderCoordinator
 import me.magnum.melonds.ui.emulator.render.OpenGlFrameRenderCoordinator
@@ -158,13 +171,14 @@ import javax.inject.Inject
 import kotlin.math.max
 
 @AndroidEntryPoint
-class EmulatorActivity : AppCompatActivity() {
+open class EmulatorActivity : AppCompatActivity() {
     companion object {
         const val KEY_ROM = "rom"
         const val KEY_PATH = "PATH"
         const val KEY_URI = "uri"
         const val KEY_BOOT_FIRMWARE_CONSOLE = "boot_firmware_console"
         const val KEY_BOOT_FIRMWARE_ONLY = "boot_firmware_only"
+        const val KEY_START_MULTIPLAYER_FIRMWARE = "start_multiplayer_firmware"
         private const val STARTUP_PRESENTATION_REFRESH_ATTEMPTS = 24
         private const val STARTUP_PRESENTATION_REFRESH_INTERVAL_MS = 100L
         private const val OVERLAY_FOCUS_ATTEMPTS = 12
@@ -183,15 +197,20 @@ class EmulatorActivity : AppCompatActivity() {
             }
         }
 
-        fun getFirmwareEmulatorActivityIntent(context: Context, consoleType: ConsoleType): Intent {
+        fun getFirmwareEmulatorActivityIntent(context: Context, consoleType: ConsoleType, startMultiplayerSession: Boolean = false): Intent {
             return Intent(context, EmulatorActivity::class.java).apply {
                 putExtra(KEY_BOOT_FIRMWARE_ONLY, true)
                 putExtra(KEY_BOOT_FIRMWARE_CONSOLE, consoleType.ordinal)
+                if (startMultiplayerSession) putExtra(KEY_START_MULTIPLAYER_FIRMWARE, true)
             }
         }
     }
 
     private lateinit var binding: ActivityEmulatorBinding
+    private var joystickDispatchView: View? = null
+    private val joystickFocusListener = ViewTreeObserver.OnGlobalFocusChangeListener { _, _ ->
+        updateJoystickDispatch()
+    }
     private val viewModel: EmulatorViewModel by viewModels(
         extrasProducer = {
             val extras = MutableCreationExtras(defaultViewModelCreationExtras)
@@ -230,6 +249,8 @@ class EmulatorActivity : AppCompatActivity() {
     lateinit var boxArtRepository: me.magnum.melonds.ui.romlist.boxart.BoxArtRepository
 
     private var presentation: ExternalPresentation? = null
+    private var gameDisplayOwner: Any? = null
+    private var phantomPlayerResumed = false
 
     private lateinit var handler: Handler
     private val displayListener = object : DisplayManager.DisplayListener {
@@ -376,7 +397,7 @@ class EmulatorActivity : AppCompatActivity() {
             viewModel.onRetroAchievementsLogoutRequested()
         } else {
             val pauseMenuStillOpen = pauseMenuState.value != null || activeOverlays.hasActiveOverlays()
-            viewModel.onSettingsChanged(resumeWhenFinished = !pauseMenuStillOpen)
+            viewModel.onSettingsChanged(resumeWhenFinished = MultiplayerSession.active || !pauseMenuStillOpen)
             if (pauseMenuStillOpen) {
                 requestOverlayHostFocus()
             }
@@ -512,12 +533,29 @@ class EmulatorActivity : AppCompatActivity() {
         onOverlaysCleared = {
             disableScreenTimeOut()
             presentation?.setPauseOverlayVisibility(false)
+            updateJoystickDispatch()
         },
         onOverlaysPresent = {
             enableScreenTimeOut()
             presentation?.setPauseOverlayVisibility(true)
+            updateJoystickDispatch()
         }
     )
+
+    private fun acquireMultiplayerWifiLock(): WifiManager.WifiLock? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !MultiplayerSession.active) return null
+        return try {
+            applicationContext.getSystemService<WifiManager>()
+                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "watermelon-multiplayer")
+                ?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+        } catch (error: RuntimeException) {
+            android.util.Log.e("Multiplayer", "Wi-Fi low latency unavailable", error)
+            null
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -527,6 +565,36 @@ class EmulatorActivity : AppCompatActivity() {
         binding = ActivityEmulatorBinding.inflate(layoutInflater)
         supportRequestWindowFeature(Window.FEATURE_NO_TITLE)
         setContentView(binding.root)
+        if (MultiplayerSession.active) {
+            lifecycleScope.launch {
+                var notified = false
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    withContext(Dispatchers.IO) {
+                        val wifiLock = acquireMultiplayerWifiLock()
+                        try {
+                            while (true) {
+                                if (MultiplayerSession.status().optBoolean("interrupted")) {
+                                    if (!notified) {
+                                        notified = true
+                                        withContext(Dispatchers.Main) {
+                                            Toast.makeText(this@EmulatorActivity, R.string.multiplayer_interrupted_message, Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                    break
+                                }
+                                delay(500)
+                            }
+                        } finally {
+                            try {
+                                if (wifiLock?.isHeld == true) wifiLock.release()
+                            } catch (error: RuntimeException) {
+                                android.util.Log.e("Multiplayer", "Wi-Fi low latency release failed", error)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         setupFullscreen()
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, windowInsets ->
             val insets = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout())
@@ -564,6 +632,18 @@ class EmulatorActivity : AppCompatActivity() {
             }
         })
         emulatorRumbleManager = EmulatorRumbleManager(this, lifecycleScope, connectedControllerManager)
+        lifecycleScope.launch {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                viewModel.emulatorState.map { state ->
+                    val slot = (state as? EmulatorState.RunningRom)?.rom?.config?.gbaSlotConfig
+                    slot == RomGbaSlotConfig.MotionPakHomebrew || slot == RomGbaSlotConfig.MotionPakRetail
+                }.distinctUntilChanged().collectLatest { usesMotionPak ->
+                    if (usesMotionPak) {
+                        EmulatorMotionManager(this@EmulatorActivity).track(connectedControllerManager)
+                    }
+                }
+            }
+        }
         currentPresentationBackend = viewModel.getConfiguredVideoRenderer().toPresentationBackend()
         frameRenderCoordinator = createFrameRenderCoordinator(currentPresentationBackend)
         choreographerFrameRenderer = ChoreographerFrameRendererFactory.createFrameRenderer(frameRenderCoordinator)
@@ -680,6 +760,7 @@ class EmulatorActivity : AppCompatActivity() {
                     showDualScreenPresets.value -> {
                         val preset by viewModel.dualScreenPreset.collectAsState()
                         val keepAspectRatio by viewModel.externalDisplayKeepAspectRatioEnabled.collectAsState()
+                        val sameSize by viewModel.sameScreenSizeEnabled.collectAsState()
                         val integerScaleEnabled by viewModel.dualScreenIntegerScaleEnabled.collectAsState()
                         val internalFillHeight by viewModel.dualScreenInternalFillHeightEnabled.collectAsState()
                         val internalFillWidth by viewModel.dualScreenInternalFillWidthEnabled.collectAsState()
@@ -699,6 +780,8 @@ class EmulatorActivity : AppCompatActivity() {
                             },
                             keepAspectRatio = keepAspectRatio,
                             onKeepAspectRatioChanged = { enabled -> viewModel.setExternalDisplayKeepAspectRatioEnabled(enabled) },
+                            sameScreenSize = sameSize,
+                            onSameScreenSizeChanged = viewModel::setSameScreenSizeEnabled,
                             integerScaleEnabled = integerScaleEnabled,
                             onIntegerScaleChanged = { enabled -> viewModel.setDualScreenIntegerScaleEnabled(enabled) },
                             internalFillHeight = internalFillHeight,
@@ -939,6 +1022,7 @@ class EmulatorActivity : AppCompatActivity() {
                         ToastEvent.RewindNotAvailableWhileRAHardcoreModeEnabled -> getString(R.string.rewind_unavailable_ra_hardcore_enabled) to Toast.LENGTH_LONG
                         ToastEvent.StateLoadFailed -> getString(R.string.failed_load_state) to Toast.LENGTH_SHORT
                         ToastEvent.InvalidAutoLoadState -> getString(R.string.invalid_auto_load_state) to Toast.LENGTH_LONG
+                        ToastEvent.MultiplayerOperationUnavailable -> getString(R.string.multiplayer_operation_unavailable) to Toast.LENGTH_LONG
                         ToastEvent.StateSaveFailed -> getString(R.string.failed_save_state) to Toast.LENGTH_SHORT
                         ToastEvent.StateStateDoesNotExist -> getString(R.string.cant_load_empty_slot) to Toast.LENGTH_SHORT
                         ToastEvent.CannotLoadSaveStatesWhenRAHardcoreIsEnabled -> getString(R.string.load_states_unavailable_ra_hardcore_enabled) to Toast.LENGTH_LONG
@@ -948,6 +1032,7 @@ class EmulatorActivity : AppCompatActivity() {
                         ToastEvent.CannotSwitchRetroAchievementsMode -> getString(R.string.retro_achievements_relaunch_to_apply_settings) to Toast.LENGTH_LONG
                         ToastEvent.GbaModeNotSupported -> getString(R.string.emulator_stop_gba_mode_unsupported) to Toast.LENGTH_SHORT
                         ToastEvent.InternalError -> getString(R.string.emulator_stop_internal_error) to Toast.LENGTH_LONG
+                        ToastEvent.WirelessUnsupported -> getString(R.string.emulator_stop_wireless_unsupported) to Toast.LENGTH_LONG
                         ToastEvent.OfflineAchievementsLedgerTampered -> getString(R.string.offline_ra_ledger_tampered_toast) to Toast.LENGTH_LONG
                         ToastEvent.OfflineAchievementsSyncFailed -> getString(R.string.offline_ra_sync_failed_toast) to Toast.LENGTH_LONG
                         ToastEvent.PendingRaStateVerificationFailed ->
@@ -1097,6 +1182,14 @@ class EmulatorActivity : AppCompatActivity() {
                             activeOverlays.addActiveOverlay(EmulatorOverlay.PENDING_SUBMISSION_CONFIRM_EXIT)
                             showPendingSubmissionsDialog.value = true
                         }
+                        is EmulatorUiEvent.ShowScreenGap -> pushConsoleOverlay(
+                            ConsoleOverlayNode.Choice(
+                                title = getString(R.string.screen_gap),
+                                labels = resources.getStringArray(R.array.screen_gap_options).toList(),
+                                selectedIndex = it.current.ordinal,
+                                onSelect = { index -> viewModel.setScreenGap(ScreenGap.entries[index]) },
+                            ),
+                        )
                         EmulatorUiEvent.ShowDualScreenPresets -> {
                             activeOverlays.addActiveOverlay(EmulatorOverlay.PRESETS_DIALOG)
                             showDualScreenPresets.value = true
@@ -1153,6 +1246,8 @@ class EmulatorActivity : AppCompatActivity() {
         lifecycleScope.launch {
             lifecycle.repeatOnLifecycle(Lifecycle.State.CREATED) {
                 viewModel.emulatorState.collectLatest {
+                    updateJoystickDispatch()
+                    backPressedCallback.isEnabled = it.isRunning() || it is EmulatorState.ValidatingRom || it is EmulatorState.LoadingRom
                     if (!it.isRunning()) releaseVirtualButtonInputs()
                     when (it) {
                         is EmulatorState.Uninitialized -> {
@@ -1198,7 +1293,6 @@ class EmulatorActivity : AppCompatActivity() {
                             binding.progressLoading.isGone = true
                             binding.textLoadingDetail.isGone = true
                             binding.viewLayoutControls.isVisible = true
-                            backPressedCallback.isEnabled = true
                             scheduleStartupPresentationRefreshes()
                             if (
                                 lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
@@ -1208,7 +1302,8 @@ class EmulatorActivity : AppCompatActivity() {
                                 viewModel.resumeEmulator()
                             }
                         }
-                        is EmulatorState.RomLoadError -> {
+                        is EmulatorState.RomLoadError,
+                        is EmulatorState.FrontendSaveSelectionRequired -> {
                             binding.viewLayoutControls.isInvisible = true
                             binding.textFps.isGone = true
                             binding.textRenderedIr.isGone = true
@@ -1217,7 +1312,11 @@ class EmulatorActivity : AppCompatActivity() {
                             binding.textLoadingDetail.isGone = true
                             showBootAnimation.value = false
                             presentation?.setInfoOverlayContent(null)
-                            showRomLoadErrorDialog(it.reason)
+                            if (it is EmulatorState.FrontendSaveSelectionRequired) {
+                                showFrontendSaveSelectionDialog(it.message)
+                            } else if (it is EmulatorState.RomLoadError) {
+                                showRomLoadErrorDialog(it.reason)
+                            }
                         }
                         is EmulatorState.FirmwareLoadError -> {
                             binding.viewLayoutControls.isInvisible = true
@@ -1247,18 +1346,7 @@ class EmulatorActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                WindowInfoTracker.getOrCreate(this@EmulatorActivity).windowLayoutInfo(this@EmulatorActivity).collect {
-                    val folds = it.displayFeatures.mapNotNull {
-                        if (it is FoldingFeature) {
-                            ScreenFold(
-                                orientation = if (it.orientation == FoldingFeature.Orientation.HORIZONTAL) Orientation.LANDSCAPE else Orientation.PORTRAIT,
-                                type = if (it.isSeparating) ScreenFold.FoldType.SEAMLESS else ScreenFold.FoldType.GAP,
-                                foldBounds = Rect(it.bounds.left, it.bounds.top, it.bounds.width(), it.bounds.height())
-                            )
-                        } else {
-                            null
-                        }
-                    }
+                observeSeparatingFolds(binding.viewLayoutControls, viewModel::setFoldableWindowDensity).collect { folds ->
                     viewModel.setScreenFolds(folds)
                 }
             }
@@ -1539,6 +1627,7 @@ class EmulatorActivity : AppCompatActivity() {
         if (isClosingEmulator) {
             return
         }
+        if (PhantomPlayer.current == null) gameDisplayOwner = Any()
         updateDisplays()
         getSystemService<DisplayManager>()?.registerDisplayListener(displayListener, null)
         getSystemService<InputManager>()?.registerInputDeviceListener(connectedControllerManager, null)
@@ -1551,16 +1640,24 @@ class EmulatorActivity : AppCompatActivity() {
             return
         }
         val currentDisplay = ContextCompat.getDisplayOrDefault(this)
-        val secondaryDisplay = secondaryDisplaySelector.getSecondaryDisplay(this)
-            .takeIf { externalDisplayMode == ExternalDisplayMode.MELON_DUAL_DS }
+        val secondaryDisplay = secondaryDisplaySelector.getSecondaryDisplay(this) {
+            PhantomPlayer.current == null && GamePanelActivity.canOpen(this, it)
+        }.takeIf { externalDisplayMode == ExternalDisplayMode.MELON_DUAL_DS }
 
         val displays = deviceLayoutDisplayMapper.mapDisplaysToLayoutDisplays(currentDisplay, secondaryDisplay)
         viewModel.setConnectedDisplays(displays)
 
-        showExternalDisplay(secondaryDisplay)
+        val usePanelActivity = PhantomPlayer.current == null && currentDisplay.displayId == Display.DEFAULT_DISPLAY &&
+            displays.mainScreenDisplay.type == LayoutDisplay.Type.BUILT_IN &&
+            displays.secondaryScreenDisplay?.type == LayoutDisplay.Type.BUILT_IN
+        showExternalDisplay(secondaryDisplay.takeIf { PhantomPlayer.current == null || phantomPlayerResumed }, usePanelActivity)
+        gameDisplayOwner?.let { owner ->
+            val occupied = setOfNotNull(currentDisplay.displayId, presentation?.display?.displayId)
+            ExternalInfoDisplayController.setGameDisplays(owner, occupied)
+        }
     }
 
-    private fun showExternalDisplay(secondaryDisplay: Display?) {
+    private fun showExternalDisplay(secondaryDisplay: Display?, usePanelActivity: Boolean = false) {
         if (isClosingEmulator) {
             return
         }
@@ -1576,6 +1673,7 @@ class EmulatorActivity : AppCompatActivity() {
                 context = this,
                 display = secondaryDisplay,
                 frameRenderCoordinator = frameRenderCoordinator,
+                usePanelActivity = usePanelActivity,
                 excludeTouchScreenFromSystemGestures = excludeTouchScreenFromSystemGestures,
             ).apply {
                 layoutView.apply {
@@ -1601,7 +1699,11 @@ class EmulatorActivity : AppCompatActivity() {
                     setPauseOverlayVisibility(true)
                 }
 
-                show()
+            }.takeIf { it.showOnDisplay() }
+            if (presentation == null) {
+                val primary = ContextCompat.getDisplayOrDefault(this)
+                viewModel.setConnectedDisplays(deviceLayoutDisplayMapper.mapDisplaysToLayoutDisplays(primary, null))
+                return
             }
             if (showBootAnimation.value) {
                 showBootAnimationOnExternalDisplay()
@@ -1642,7 +1744,7 @@ class EmulatorActivity : AppCompatActivity() {
             return
 
         lifecycleScope.launch {
-            if (viewModel.isRunningRomLaunch(launchArgs)) {
+            if (viewModel.matchesRunningLaunch(launchArgs)) {
                 setIntent(intent)
                 return@launch
             }
@@ -1672,6 +1774,14 @@ class EmulatorActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener(joystickFocusListener)
+            updateJoystickDispatch(resumed = true)
+        }
+        if (PhantomPlayer.current != null) {
+            phantomPlayerResumed = true
+            updateDisplays()
+        }
         viewModel.onHostResumed()
         choreographerFrameRenderer.startRendering()
         startShaderDiagnosticsPolling()
@@ -1687,8 +1797,20 @@ class EmulatorActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        updateJoystickDispatch()
         if (!hasFocus) releaseVirtualButtonInputs()
         setupFullscreen()
+    }
+
+    private fun updateJoystickDispatch(resumed: Boolean = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val target = if (resumed && hasWindowFocus() && MelonEmulator.isLowLatencyEnabled &&
+            viewModel.emulatorState.value.isRunning() && !activeOverlays.hasActiveOverlays()
+        ) currentFocus ?: window.decorView else null
+        if (joystickDispatchView === target) return
+        joystickDispatchView?.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_NONE)
+        target?.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_JOYSTICK)
+        joystickDispatchView = target
     }
 
     private fun setupFullscreen() {
@@ -1777,7 +1899,7 @@ class EmulatorActivity : AppCompatActivity() {
     }
 
     private fun applyDualScreenPresetSwapState(preset: DualScreenPreset = viewModel.dualScreenPreset.value) {
-        if (preset == DualScreenPreset.OFF) {
+        if (preset == DualScreenPreset.OFF || presentation == null) {
             return
         }
 
@@ -2208,7 +2330,8 @@ class EmulatorActivity : AppCompatActivity() {
 
         isClosingEmulator = true
         releaseEmulatorUiResources()
-        finish()
+        val player = PhantomPlayer.current
+        if (player == null) finish() else player.notify(PhantomPlayer.CLOSE)
     }
 
     private fun releaseEmulatorUiResources() {
@@ -2268,7 +2391,9 @@ class EmulatorActivity : AppCompatActivity() {
     }
 
     private fun handleBackPressed() {
-        if (isRewindWindowOpen()) {
+        if (!viewModel.emulatorState.value.isRunning()) {
+            viewModel.cancelRomLaunch()
+        } else if (isRewindWindowOpen()) {
             closeRewindWindow()
         } else {
             viewModel.pauseEmulator(true)
@@ -3960,6 +4085,19 @@ class EmulatorActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showFrontendSaveSelectionDialog(message: String) {
+        activeOverlays.addActiveOverlay(EmulatorOverlay.ROM_LOAD_ERROR_DIALOG)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.frontend_save_selection_title)
+            .setMessage(message)
+            .setPositiveButton(R.string.frontend_save_open_library) { _, _ ->
+                startActivity(Intent(this, RomListActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .setOnDismissListener { finish() }
+            .show()
+    }
+
     private fun showRomNotFoundDialog(romPath: String) {
         activeOverlays.addActiveOverlay(EmulatorOverlay.ROM_NOT_FOUND_DIALOG)
         AlertDialog.Builder(this)
@@ -4026,14 +4164,24 @@ class EmulatorActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.decorView.viewTreeObserver.removeOnGlobalFocusChangeListener(joystickFocusListener)
+            updateJoystickDispatch(resumed = false)
+        }
         releaseVirtualButtonInputs()
+        if (PhantomPlayer.current != null) {
+            phantomPlayerResumed = false
+            showExternalDisplay(null)
+        }
         cancelStartupPresentationRefreshes()
         stopShaderDiagnosticsPolling()
         frontendInputHandler.clearFastForwardHold()
         enableScreenTimeOut()
-        choreographerFrameRenderer.stopRendering()
-        if (!isClosingEmulator && !isFinishing) {
-            viewModel.pauseEmulator(false)
+        if (!MultiplayerSession.active) {
+            choreographerFrameRenderer.stopRendering()
+            if (!isClosingEmulator && !isFinishing) {
+                viewModel.pauseEmulator(false)
+            }
         }
     }
 
@@ -4057,6 +4205,9 @@ class EmulatorActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        showExternalDisplay(null)
+        gameDisplayOwner?.let { ExternalInfoDisplayController.setGameDisplays(it, emptySet()) }
+        gameDisplayOwner = null
         cancelStartupPresentationRefreshes()
         getSystemService<DisplayManager>()?.unregisterDisplayListener(displayListener)
         getSystemService<InputManager>()?.unregisterInputDeviceListener(connectedControllerManager)

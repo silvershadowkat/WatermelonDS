@@ -1,5 +1,6 @@
 package me.magnum.melonds.ui.romlist
 
+import me.magnum.melonds.ui.romlist.boxart.boxArtKey
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.lifecycle.ViewModel
@@ -61,19 +62,23 @@ class RomListViewModel @Inject constructor(
 
     private val _searchQuery = MutableStateFlow("")
 
-    private val _boxArtByUri = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val _boxArtByRom = MutableStateFlow<Map<String, String>>(emptyMap())
 
-    val boxArtByUri: StateFlow<Map<String, String>> = _boxArtByUri.asStateFlow()
+    val boxArtByRom: StateFlow<Map<String, String>> = _boxArtByRom.asStateFlow()
     val romCoversEnabled = settingsRepository.observeRomCoverEnabled()
         .stateIn(viewModelScope, SharingStarted.Eagerly, settingsRepository.isRomCoverEnabled())
     private val boxArtRequestsInFlight = mutableSetOf<String>()
     private val boxArtSemaphore = kotlinx.coroutines.sync.Semaphore(4)
 
+    suspend fun prepareRom(rom: Rom): Rom? {
+        return if (rom.isInstalledDsiWareShortcut) rom else romsRepository.getRomAtUri(rom.uri)
+    }
+
     fun requestBoxArt(rom: Rom) {
         if (!settingsRepository.isRomCoverEnabled()) return
         if (rom.config.iconSource != RomIconSource.DEFAULT) return
-        val key = rom.uri.toString()
-        if (_boxArtByUri.value.containsKey(key)) return
+        val key = rom.boxArtKey()
+        if (_boxArtByRom.value.containsKey(key)) return
         synchronized(boxArtRequestsInFlight) {
             if (!boxArtRequestsInFlight.add(key)) return
         }
@@ -81,7 +86,7 @@ class RomListViewModel @Inject constructor(
             val url = boxArtSemaphore.withPermit {
                 runCatching { boxArtRepository.getBoxArtUrl(rom) }.getOrNull()
             }
-            _boxArtByUri.update { it + (key to (url ?: "")) }
+            _boxArtByRom.update { it + (key to (url ?: "")) }
             synchronized(boxArtRequestsInFlight) {
                 boxArtRequestsInFlight.remove(key)
             }
@@ -740,6 +745,7 @@ class RomListViewModel @Inject constructor(
         return if (sortingOrder == SortingOrder.ASCENDING) {
             Comparator { o1: Rom, o2: Rom ->
                 when {
+                    o1.lastPlayed == null && o2.lastPlayed == null -> o1.name.compareTo(o2.name)
                     o1.lastPlayed == null -> -1
                     o2.lastPlayed == null -> 1
                     else -> o1.lastPlayed!!.compareTo(o2.lastPlayed)
@@ -748,6 +754,7 @@ class RomListViewModel @Inject constructor(
         } else {
             Comparator { o1: Rom, o2: Rom ->
                 when {
+                    o1.lastPlayed == null && o2.lastPlayed == null -> o1.name.compareTo(o2.name)
                     o2.lastPlayed == null -> -1
                     o1.lastPlayed == null -> 1
                     else -> o2.lastPlayed!!.compareTo(o1.lastPlayed)
